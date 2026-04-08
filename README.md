@@ -202,6 +202,265 @@ python main.py --json_list=<json-path> --distributed --data_dir=<data-path> --va
 By following the commands for evaluating `Swin UNETR` in the above, `test.py` saves the segmentation outputs
 in the original spacing in a new folder based on the name of the experiment which is passed by `--exp_name`.
 
+# Running on vast.ai (A–Z Guide)
+
+This section walks through every step needed to rent a GPU on [vast.ai](https://vast.ai), transfer data and code, set up the environment, and run training end-to-end.
+
+---
+
+## 1. Rent a GPU Instance
+
+1. Go to [vast.ai/console](https://vast.ai/console) → **Search** tab.
+2. Recommended filters:
+   - **GPU**: RTX 3090 / RTX 4090 / A100 (≥ 24 GB VRAM)
+   - **Disk**: ≥ 100 GB
+   - **Image**: `pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime`
+3. Click **Rent** on the chosen instance.
+
+---
+
+## 2. Generate an SSH Key (Windows)
+
+Open PowerShell and run:
+
+```powershell
+ssh-keygen -t ed25519 -C "vastai"
+```
+
+Accept the default path (`C:\Users\<you>\.ssh\id_ed25519`).  
+Copy the **public key** to your clipboard:
+
+```powershell
+Get-Content "$env:USERPROFILE\.ssh\id_ed25519.pub" | Set-Clipboard
+```
+
+Paste it into **vast.ai → Account → SSH Keys → Add SSH Key**.
+
+---
+
+## 3. Connect via Cursor (Remote SSH)
+
+1. Press `Ctrl+Shift+P` → **Remote-SSH: Add New SSH Host**.
+2. Enter the connection string shown in the vast.ai instance panel, e.g.:
+
+```
+ssh -p 44143 root@185.62.108.226
+```
+
+3. Press `Ctrl+Shift+P` → **Remote-SSH: Connect to Host** and select the host you just added.
+4. Open the terminal inside Cursor (`Ctrl+\`\`\``).
+
+---
+
+## 4. Clone the Project onto the Instance
+
+```bash
+cd /
+git clone https://github.com/<your-org>/research-contributions.git
+cd research-contributions/SwinUNETR/BRATS21
+```
+
+> Or upload with `rsync` from your local machine if the repo is private:
+> ```powershell
+> rsync -avz -e "ssh -p 44143" "C:\Users\<you>\Desktop\IPCV\S2\TRDP\research-contributions\SwinUNETR\BRATS21\" root@185.62.108.226:/SwinUNETR/BRATS21/
+> ```
+
+---
+
+## 5. Download Data from S3
+
+```bash
+# Install AWS CLI if missing
+pip install awscli
+
+# Configure credentials (only needed for private buckets)
+aws configure   # enter Access Key, Secret Key, region
+
+# Download training data
+aws s3 sync s3://<your-bucket>/training-data/ /SwinUNETR/data/
+
+# Verify
+ls /SwinUNETR/data/
+du -sh /SwinUNETR/data/
+```
+
+---
+
+## 6. Set Up the Python Environment
+
+```bash
+# Create a virtual environment
+python -m venv /venv/swinunetr
+source /venv/swinunetr/bin/activate
+
+# Upgrade build tools first (avoids pkg_resources errors)
+pip install --upgrade pip setuptools wheel
+
+# Install dependencies
+cd /SwinUNETR/BRATS21
+pip install -r requirements.txt
+
+# Fix NumPy 2.x incompatibility with PyTorch
+pip install "numpy<2.0"
+
+# Fix pytorch-ignite version if needed
+pip install "pytorch-ignite==0.4.12"
+```
+
+Verify the environment is healthy:
+
+```bash
+python -c "import torch; print('torch:', torch.__version__); print('cuda:', torch.cuda.is_available())"
+```
+
+---
+
+## 7. Generate the Fold JSON
+
+If you do not already have `jsons/brats2024_folds.json`, generate it:
+
+```bash
+python explore_brats2024.py
+```
+
+This creates `jsons/brats2024_folds.json` with patient-level 5-fold splits (required to avoid data leakage from longitudinal timepoints).
+
+---
+
+## 8. Smoke Test (1–2 epochs)
+
+Always run a quick sanity check before the full run to confirm labels load correctly and Dice values are non-zero:
+
+```bash
+python main.py \
+  --dataset brats2024 \
+  --data_dir /SwinUNETR/data \
+  --json_list ./jsons/brats2024_folds.json \
+  --logdir smoke_test \
+  --fold 0 \
+  --max_epochs 2 \
+  --val_every 1 \
+  --workers 4 \
+  --feature_size 48 \
+  --in_channels 4 \
+  --out_channels 3 \
+  --use_checkpoint \
+  --save_checkpoint
+```
+
+After epoch 1 you should see `Dice_TC`, `Dice_WT`, `Dice_ET` all **> 0**. If they are all zero the label mapping is wrong — check `--dataset` flag.
+
+---
+
+## 9. Full Training (persistent via tmux)
+
+Start a tmux session so training survives SSH disconnects:
+
+```bash
+tmux new -s training
+```
+
+Inside the session, run training:
+
+```bash
+cd /SwinUNETR/BRATS21
+source /venv/swinunetr/bin/activate
+
+python main.py \
+  --dataset brats2024 \
+  --data_dir /SwinUNETR/data \
+  --json_list ./jsons/brats2024_folds.json \
+  --logdir brats2024_fold0 \
+  --fold 0 \
+  --max_epochs 300 \
+  --val_every 20 \
+  --batch_size 1 \
+  --sw_batch_size 4 \
+  --workers 8 \
+  --feature_size 48 \
+  --in_channels 4 \
+  --out_channels 3 \
+  --use_checkpoint \
+  --save_checkpoint \
+  --squared_dice \
+  --optim_lr 1e-4 \
+  --lrschedule warmup_cosine \
+  --warmup_epochs 50 \
+  2>&1 | tee brats2024_fold0.log
+```
+
+**Detach** from tmux (training keeps running):
+
+```
+Ctrl+B  then  D
+```
+
+You can now close Cursor entirely.
+
+---
+
+## 10. Monitor Training
+
+| Task | Command |
+|---|---|
+| Reattach to session | `tmux attach -t training` |
+| List running sessions | `tmux ls` |
+| Tail the log | `tail -f /SwinUNETR/BRATS21/brats2024_fold0.log` |
+| GPU utilisation | `watch -n 2 nvidia-smi` |
+
+Each epoch prints:
+
+```
+Final training  19/299  loss: 0.4821  | Dice_TC: 0.4213  Dice_WT: 0.6011  Dice_ET: 0.3874  time 42.3s
+```
+
+---
+
+## 11. TensorBoard
+
+Forward port 6006 when connecting so you can open TensorBoard in your local browser:
+
+```
+ssh -p 44143 root@185.62.108.226 -L 6006:localhost:6006
+```
+
+Then on the instance:
+
+```bash
+tensorboard --logdir /SwinUNETR/BRATS21/runs/ --port 6006
+```
+
+Open `http://localhost:6006` in your local browser.
+
+---
+
+## 12. Save Results Before Destroying the Instance
+
+Copy checkpoints and logs back to your machine before stopping the instance:
+
+```powershell
+# Run on your local Windows machine
+rsync -avz -e "ssh -p 44143" root@185.62.108.226:/SwinUNETR/BRATS21/runs/ "C:\Users\<you>\Desktop\IPCV\S2\TRDP\research-contributions\SwinUNETR\BRATS21\runs\"
+```
+
+Or upload to S3:
+
+```bash
+aws s3 sync /SwinUNETR/BRATS21/runs/ s3://<your-bucket>/runs/
+```
+
+---
+
+## Dataset `--dataset` Flag Reference
+
+| Flag value | Label mapping | Use when |
+|---|---|---|
+| `brats2021` | ET = label 4 | Training on original BraTS 2021 data |
+| `brats2023` | ET = label 3 | Training on BraTS 2023 GLI data |
+| `brats2024` | ET = label 3, RC = label 4 (included in WT) | Training on BraTS 2024 GLI data |
+
+---
+
 # Citation
 If you find this repository useful, please consider citing UNETR paper:
 
