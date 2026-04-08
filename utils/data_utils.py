@@ -90,14 +90,60 @@ def datafold_read(datalist, basedir, fold=0, key="training"):
     return tr, val
 
 
+def _brats_label_transform(dataset: str) -> transforms.MapTransform:
+    """
+    Return the correct label-to-multichannel transform for the given BraTS dataset.
+
+    BraTS2021 : ET = label 4  (original pipeline)
+    BraTS2023 : ET = label 3  (label 4 does not exist)
+    BraTS2024 : ET = label 3, RC (Resection Cavity) = label 4
+                RC is included in WT (Option B — recommended for post-treatment)
+
+    Output channels in all cases: [TC, WT, ET]
+    """
+    if dataset == "brats2021":
+        return transforms.ConvertToMultiChannelBasedOnBratsClassesd(keys="label")
+
+    if dataset == "brats2023":
+        return transforms.Lambdad(
+            keys="label",
+            func=lambda x: torch.stack(
+                [
+                    (x == 1) | (x == 3),                         # TC : NCR + ET
+                    (x == 1) | (x == 2) | (x == 3),              # WT : NCR + Edema + ET
+                    x == 3,                                       # ET
+                ],
+                dim=0,
+            ).float(),
+        )
+
+    if dataset == "brats2024":
+        return transforms.Lambdad(
+            keys="label",
+            func=lambda x: torch.stack(
+                [
+                    (x == 1) | (x == 3),                         # TC : NETC + ET
+                    (x == 1) | (x == 2) | (x == 3) | (x == 4),  # WT : NETC + SNFH + ET + RC
+                    x == 3,                                       # ET
+                ],
+                dim=0,
+            ).float(),
+        )
+
+    raise ValueError(
+        f"Unknown dataset '{dataset}'. Choose from: brats2021, brats2023, brats2024"
+    )
+
+
 def get_loader(args):
     data_dir = args.data_dir
     datalist_json = args.json_list
     train_files, validation_files = datafold_read(datalist=datalist_json, basedir=data_dir, fold=args.fold)
+    label_transform = _brats_label_transform(getattr(args, "dataset", "brats2021"))
     train_transform = transforms.Compose(
         [
             transforms.LoadImaged(keys=["image", "label"]),
-            transforms.ConvertToMultiChannelBasedOnBratsClassesd(keys="label"),
+            label_transform,
             transforms.CropForegroundd(
                 keys=["image", "label"], source_key="image", k_divisible=[args.roi_x, args.roi_y, args.roi_z], allow_smaller=True
             ),
@@ -116,7 +162,7 @@ def get_loader(args):
     val_transform = transforms.Compose(
         [
             transforms.LoadImaged(keys=["image", "label"]),
-            transforms.ConvertToMultiChannelBasedOnBratsClassesd(keys="label"),
+            label_transform,
             transforms.NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
             transforms.ToTensord(keys=["image", "label"]),
         ]
@@ -125,7 +171,7 @@ def get_loader(args):
     test_transform = transforms.Compose(
         [
             transforms.LoadImaged(keys=["image", "label"]),
-            transforms.ConvertToMultiChannelBasedOnBratsClassesd(keys="label"),
+            label_transform,
             transforms.NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
             transforms.ToTensord(keys=["image", "label"]),
         ]

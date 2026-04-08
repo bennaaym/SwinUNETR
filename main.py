@@ -89,6 +89,16 @@ parser.add_argument(
     help="pretrained checkpoint directory",
 )
 parser.add_argument("--squared_dice", action="store_true", help="use squared Dice")
+parser.add_argument(
+    "--dataset",
+    default="brats2023",
+    type=str,
+    choices=["brats2021", "brats2023", "brats2024"],
+    help="BraTS dataset version — controls label-to-channel mapping. "
+         "brats2021: ET=label4 (original). "
+         "brats2023: ET=label3. "
+         "brats2024: ET=label3, RC=label4 (RC included in WT).",
+)
 
 
 def main():
