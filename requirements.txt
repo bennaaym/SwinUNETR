@@ -1,5 +1,9 @@
 git+https://github.com/Project-MONAI/MONAI.git@07de215c
-nibabel==3.1.1
+monai==1.1.0
+nibabel==5.3.3
 tqdm==4.59.0
-einops==0.4.1
+einops==0.8.2
 tensorboardX==2.1
+protobuf==3.20.3
+numpy==1.26.4
+pytorch-ignite==0.4.12
