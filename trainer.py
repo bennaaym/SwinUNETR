@@ -148,6 +148,7 @@ def run_training(
     if args.amp:
         scaler = GradScaler()
     val_acc_max = 0.0
+    last_val_acc = np.zeros(3)
     for epoch in range(start_epoch, args.max_epochs):
         if args.distributed:
             train_loader.sampler.set_epoch(epoch)
@@ -161,6 +162,9 @@ def run_training(
             print(
                 "Final training  {}/{}".format(epoch, args.max_epochs - 1),
                 "loss: {:.4f}".format(train_loss),
+                "| Dice_TC: {:.4f}  Dice_WT: {:.4f}  Dice_ET: {:.4f}".format(
+                    last_val_acc[0], last_val_acc[1], last_val_acc[2]
+                ),
                 "time {:.2f}s".format(time.time() - epoch_time),
             )
         if args.rank == 0 and writer is not None:
@@ -185,6 +189,7 @@ def run_training(
                 Dice_TC = val_acc[0]
                 Dice_WT = val_acc[1]
                 Dice_ET = val_acc[2]
+                last_val_acc = val_acc
                 print(
                     "Final validation stats {}/{}".format(epoch, args.max_epochs - 1),
                     ", Dice_TC:",
