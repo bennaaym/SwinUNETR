@@ -6,7 +6,7 @@ DATA_DIR="/SwinUNETR/data/brats2024"
 JSON_LIST="./jsons/brats2024_folds.json"
 FOLD=${1:-0}
 MAX_EPOCHS=300
-VAL_EVERY=20
+VAL_EVERY=10
 LOGDIR="${DATASET}_fold${FOLD}"
 LOG_FILE="${LOGDIR}.log"
 # ──────────────────────────────────────────────────────────────
