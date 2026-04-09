@@ -1,4 +1,3 @@
-git+https://github.com/Project-MONAI/MONAI.git@07de215c
 monai==1.1.0
 nibabel==5.3.3
 tqdm==4.59.0
