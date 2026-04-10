@@ -1,0 +1,495 @@
+The 2024 Brain Tumor Segmentation (BraTS) Challenge: Glioma
+Segmentation on Post-treatment MRI
+arXiv:2405.18368v1  [cs.CV]  28 May 2024
+Maria Correia de Verdier1,2,∗,†,‡,§,¶ Rachit Saluja3,4,∗,†,‡ Louis Gagnon2,7,†,§,¶ Dominic LaBella8,†,‡,§,¶
+Ujjwall Baid5,†,‡,¶ Nourel Hoda Tahon9,†,§,¶ Martha Foltyn-Dumitru6,‡,¶ Jikai Zhang10,§,¶ Maram
+Alafif2,§ Saif Baig11,§ Ken Chang12,§ Gennaro D’Anna13,§ Lisa Deptula14,§ Diviya Gupta15,§ Muhammad
+Ammar Haider16,§ Ali Hussain17,§ Michael Iv12,§ Marinos Kontzialis18,§ Paul Manning2,19,§ Farzan
+Moodi20,§ Teresa Nunes21,22,§ Aaron Simon23,§ Nico Sollmann24,25,§ David Vu26,§ Maruf Adewole27,‡ Jake
+Albrecht28,‡ Udunna Anazodo29,‡ Rongrong Chai28,‡ Verena Chung28,‡ Shahriar Faghani30,‡ Keyvan
+Farahani31,‡ Anahita Fathi Kazerooni32,33,‡ Eugenio Iglesias34,‡ Florian Kofler35,‡ Hongwei Li34,‡ Marius
+George Linguraru36,37,‡ Bjoern Menze38,‡ Ahmed W. Moawad39,‡ Yury Velichko40,‡ Benedikt Wiestler41,‡
+Talissa Altes9,¶ Patil Basavasagar42,¶ Martin Bendszus6,¶ Gianluca Brugnara6,¶ Jaeyoung Cho6,¶ Yaseen
+Dhemesh9,¶ Brandon K.K. Fields43,§,¶ Filip Garrett44,¶ Jaime Gass9,¶ Lubomir Hadjiiski42,¶ Jona
+Hattangadi-Gluth45,¶ Christopher Hess43,¶ Jessica L. Houk46,¶ Edvin Isufi9,¶ Lester J. Layfield44,¶
+George Mastorakos47,¶ John Mongan43,¶ Pierre Nedelec43,¶ Uyen Nguyen48,¶ Sebastian Oliva42,¶
+Matthew W. Pease49,‡,¶ Aditya Rastogi6,¶ Jason Sinclair44,¶ Robert X. Smith47,¶ Leo P. Sugrue43,¶
+Jonathan Thacker9,¶ Igor Vidic47,¶ Javier Villanueva-Meyer43,¶ Nathan S. White47,¶ Mariam
+Aboian50,†,‡ Gian Marco Conte30,†,‡ Anders Dale2,¶ Mert R. Sabuncu3,4,† Tyler M. Seibert51,§,¶ Brent
+Weinberg52,‡,§ Aly Abayazeed53,†,‡,§ Raymond Huang54,55,†,‡,§ Sevcan Turk42,¶ Andreas M.
+Rauschecker43,§,¶ Nikdokht Farid2,†,¶ Philipp Vollmuth6,56,†,‡,¶ Ayman Nada9,†,§,¶ Spyridon Bakas5,†,‡,¶
+Evan Calabrese46,†,‡,§,¶ Jeffrey D. Rudie2,26,+,†,‡,§,¶
+1 Department of Surgical Sciences, section of Neuroradiology, Uppsala University, Sweden
+2 Department of Radiology, University of California San Diego, CA, USA
+3 Department of Electical and Computer Engineering , Cornell University and Cornell Tech, New York, NY, USA
+4 Department of Radiology, Weill Cornell Medicine
+5 Department of Pathology and Laboratory Medicine, Indiana Univeristy, IN, USA
+6 Department of Neuroradiology, Heidelberg University, Germany
+7 University of Laval, Quebec City, QC, Canada
+8 Department of Radiation Oncology, Duke University, Durham, NC, USA
+9 Radiology Department, University of Missouri, Columbia, MO, USA
+10 Department of Electrical and Computer Engineering, Duke University, Durham, NC, USA
+11 Department of Radiology, Nassau Medical Center, East Meadow, NY, USA
+12 Department of Radiology, Stanford University, CA, USA
+13 Neuroimaging Unit, ASST Ovest Milanese- Legnano (Milan)- Italy
+14 Ross University School of Medicine, Bridgetown, Barbados
+15 Department of Radiology, University of California Los Angeles, CA, USA
+16 C.M.H. Lahore Medical College & Institute of Dentistry, Lahore, Pakistan
+17 Department of Imaging Sciences, University of Rochester Medical Center, Rochester, NY, USA
+18 Department of Radiology, Department of Radiology, Northwestern University, Chicago, IL, USA
+19 Department of Radiology, VA San Diego Medical Center
+20 School of Medicine, Iran University of Medical Sciences, Tehran, Iran
+21 Neuroradiology Department, Hospital Garcia de Orta- Unidade Local de Sa´ude de Almada Seixal, EPE; Almada, Portugal
+22 Imaging Department, Hospital da Luz Lisboa, Lisbon, Portugal
+23 Department of Radiation Oncology, University of California Irvine, CA, USA
+24 Department of Diagnostic and Interventional Radiology, University Hospital Ulm, Ulm, Germany
+25 Department of Diagnostic and Interventional Neuroradiology, School of Medicine, Klinikum rechts der Isar, Technical University
+of Munich, Munich, Germany
+26 Department of Radiology, Scripps Clinic Medical Group, CA, USA
+27 Medical Artificial Intelligence Laboratory (MAI Lab), Lagos, Nigeria
+28 Sage Bionetworks
+29 Montreal Neurological Institute (MNI), McGill University, Montreal, QC, Canada
+30 Department of Radiology, Mayo Clinic, Rochester, MN, USA
+31 National Institute of Health, USA
+32 Division of Neurosurgery, The Children’s Hospital of Philadelphia, PA, USA
+33 Department of Neurosurgery, University of Pennsylvania, Philadelphia, PA, USA
+34 Athinoula A Martinos Center for Biomedical Imaging, Massachusetts General Hospital, Boston, MA, USA
+35 Helmholtz AI, Helmholtz Munich, Germany
+36 Children’s National Hospital, Washington DC, USA
+37 George Washington University, Washington DC, USA
+38 University of Zurich, Switzerland
+39 Department of Radiology, Mercy Catholic Medical Center, Darby, PA, USA
+40 Department of Radiology, Northwestern University, Chicago IL, USA
+41 Klinikum rechts der Isar, Technical University of Munich, Germany
+42 Department of Radiology , University of Michigan, MI, USA
+43 Department of Radiology and Biomedical Imaging, University of California San Francisco, CA, USA
+44 Pathology Department, University of Missouri, Columbia, MO, USA
+45 Department of Radiation Oncology, University of California San Diego, CA, USA
+46 Department of Radiology, Duke University, Durham, NC, USA
+47 Cortechs.ai
+48 School of Medicine, University of California San Diego, CA, USA
+49 Department of Neurosurgery, Indiana Univeristy, IN, USA
+50 Department of Radiology, The Children’s Hospital of Philadelphia, PA, USA
+51 Departments of Radiation Medicine and Applied Sciences, Radiology, and Bioengineering, University of California San Diego,
+CA, USA
+52 Department of Radiology and Imaging Sciences, Emory University, Atlanta, GA, USA
+53 Stanford University, CA, USA
+54 Department of Radiology, Brigham and Women’s Hospital, Boston, MA, USA
+55 Harvard Medical School, Boston, MA, USA
+56 Division for Computational Radiology & Clinical AI, University Hospital Bonn
+* Equal first authors.
++ Senior author.
+† 2024 BraTS Post-Treatment Challenge Organizer.
+‡ 2024 BraTS Organizer.
+§ Annotator.
+¶ Data Contributor.
+** Corresponding author: {jeff.rudie@gmail.com}
+Abstract. Gliomas are the most common malignant primary brain tumors in adults and one of
+the deadliest types of cancer. There are many challenges in treatment and monitoring due to the
+genetic diversity and high intrinsic heterogeneity in appearance, shape, histology, and treatment
+response. Treatments include surgery, radiation, and systemic therapies, with magnetic resonance
+imaging (MRI) playing a key role in treatment planning and post-treatment longitudinal assessment.
+The 2024 Brain Tumor Segmentation (BraTS) challenge on post-treatment glioma MRI will provide
+a community standard and benchmark for state-of-the-art automated segmentation models based
+on the largest expert-annotated post-treatment glioma MRI dataset. Challenge competitors will
+develop automated segmentation models to predict four distinct tumor sub-regions consisting of
+enhancing tissue (ET), surrounding non-enhancing T2/fluid-attenuated inversion recovery (FLAIR)
+hyperintensity (SNFH), non-enhancing tumor core (NETC), and resection cavity (RC). Models
+will be evaluated on separate validation and test datasets using standardized performance metrics
+utilized across the BraTS 2024 cluster of challenges, including lesion-wise Dice Similarity Coefficient
+and Hausdorff Distance. Models developed during this challenge will advance the field of automated
+MRI segmentation and contribute to their integration into clinical practice, ultimately enhancing
+patient care.
+Keywords: Brain Tumors, Post-treatment, Segmentation, Cancer, Challenge, Glioma, Diffuse Glioma,
+Glioblastoma, MICCAI, BraTS, Machine Learning, Artificial Intelligence, AI, Data-centric Machine
+Learning
+1 Introduction
+Gliomas are among the deadliest types of cancer and constitute the most prevalent malignant primary
+brain tumors in adults. According to the Central Brain Tumor Registry of the United States, gliomas as
+a group represent approximately 25% of all primary brain tumors and 80% of malignant primary brain
+and central nervous system tumors, with diffuse gliomas being the most common malignant subtype [1].
+Diffuse gliomas are a genetically diverse group of disorders, comprising astrocytoma, oligodendroglioma,
+and glioblastoma, encompassing both low- and high-grade gliomas (World Health Organization [WHO]
+grades 2-4) [2]. They are characterized by their infiltrative growth pattern within the central nervous
+system, presenting substantial challenges for treatment and monitoring due to their variability in biological
+behavior, prognosis, and response to therapy.
+Treatment for diffuse gliomas involves a multi-modal approach tailored to the tumor’s characteristics
+and the patient’s health and includes surgery, radiation therapy, and systemic therapies (i.e. chemotherapy,
+immunotherapy, and targeted therapy). Years of extensive research to improve diagnosis, characterization,
+and treatment have decreased mortality rates, but gliomas remain one of the deadliest types of malignancies.
+The prognosis varies depending on tumor grade and molecular type, the patient’s age and health, and
+how they respond to treatment. Median survival is lowest for glioblastoma (isocitrate dehydrogenase
+[IDH]-wildtype, WHO grade 4), with overall survival of 8 months, extending to 14 months with standard
+of-care treatment, while it is highest for oligodendroglioma at approximately 17 years [1,3]. Magnetic
+resonance imaging (MRI) remains the gold standard for post-treatment imaging across the spectrum
+of diffuse gliomas. It provides crucial information on tumor size, location, and morphological changes
+over time. Post-treatment imaging of diffuse gliomas is a fundamental part of patient management that
+significantly influences clinical decision making and outcomes.
+2024 BraTS Post-Treatment Glioma Challenge
+3
+Most prior research on brain tumor segmentation has been performed in the pre-treatment setting,
+with a recent survey finding that 98.3% of published glioma segmentation studies had been performed on
+pre-operative imaging [4]. These studies typically utilized pre-operative data from The Cancer Imaging
+Archives (TCIA) [5] or prior Brain Tumor Segmentation (BraTS) challenges [6–8], which first began in
+2012.
+The combination of treatment-related changes, including resection cavities, blood products, post
+radiation inflammation, and gliosis, combined with the already naturally ill-defined tumor borders seen in
+infiltrative diffuse gliomas makes segmentation a challenging task, which is not addressed by segmentation
+models trained on untreated tumors. While several recent studies involving glioma segmentation have
+been performed in the post-treatment setting [9–17], relatively little post-treatment glioma data with
+voxelwise annotations exists publicly [17,18].
+The 2024 BraTS challenge is the first to focus on post-treatment gliomas. The goal is to create a public
+database of annotated post-treatment glioma MRIs and a benchmarking environment for the development
+and evaluation of deep learning segmentation algorithms. The 2024 BraTS post-treatment glioma challenge
+utilizes a new dataset consisting only of post-treatment MRIs of low- and high-grade diffuse gliomas. It
+includes the resection cavity (RC) as a new tissue subregion. Algorithms developed from this challenge
+could be used as an objective measure for assessing residual tumor volume, which can guide treatment.
+Moreover, the dataset can serve as a starting point for future studies aimed at distinguishing treatment
+changes from residual/recurrent tumor, predicting outcomes, and evaluating response to treatment.
+2 Methods
+2.1 Data
+Retrospective multi-institutional cohorts of patients, diagnosed with diffuse gliomas having already
+undergone treatment, which may include surgery, radiation, and/or systemic therapy. Data was contributed
+from seven different academic medical centers (Figure 1, Table 1): Duke University, University of California
+San Francisco (UCSF; which consists of the previously described UCSF Longitudinal Post-Treatment
+Diffuse Glioma [UCSF-LPTDG]) [17], University of Missouri Columbia, University of California San Diego,
+Heidelberg University Hospital, University of Michigan and Indiana University.
+Contributing Sites
+Number of Cases (approximate)
+Duke University
+University of California San Francisco
+University of Missouri Columbia
+University of California San Diego
+Heidelberg University Hospital
+University of Michigan
+Indiana University
+680
+600
+400
+350
+300
+100
+70
+Total
+2200
+Table 1: Number of cases contributed by each site.
+The patients have been clinically scanned with multiparametric MRI (mpMRI) acquisition protocols
+including the following MRI sequences:
+1. Pre-contrast T1-weighted (T1)
+2. Contrast-enhanced T1-weighted (T1-Gd)
+3. T2-weighted (T2)
+4. T2-weighted fluid-attenuated inversion recovery (FLAIR)
+4
+Correia de Verdier, Saluja & Rudie
+Fig.1: Map showing institutions from USA and Germany contributing data to the 2024 Brain Tumor
+Segmentation (BraTS) post-treatment glioma challenge and their relative sample size.
+2.2 Data Preprocessing
+The preprocessing pipeline (Figure 2) applied to all the data considered in the 2024 BraTS post-treatment
+glioma challenge was similar to the one evaluated and followed by the BraTS 2017-2023 challenges [6–8,19].
+Raw MRI scans were first carefully reviewed by radiologists from individual institutions. The T1, T1-Gd,
+T2, and FLAIR sequences were then extracted and named according to the standard BraTS naming
+convention. The dcm2niix software was applied to the four sequences to convert the raw scans from their
+original Digital Imaging and Communications in Medicine (DICOM) file format to the Neuroimaging
+Informatics Technology Initiative (NIfTI) file format [20]. Following the conversion to NIfTI files, we
+performed brain extraction to remove any apparent non-brain tissue (e.g., neck fat, skull, eyeballs) using
+HD-BET1 [21]. The brain-extracted T1, T1-Gd, T2, and FLAIR sequences were registered to the Linear
+Symmetrical MNI Atlas using affine registration via the CapTK/Greedy software [22]. Several institutions
+that contributed to the dataset processed their data in a similar in-house pipeline or the FeTS 2.0
+platform2.
+The four sequences, or the image volume data, were then segmented using five different pre-segmentation
+approaches, all of which used the nnU-Net [23].
+1. 3D U-Net trained by nnU-Net V1 on post-treatment glioma data acquired by Duke and UCSF using
+f
+ive-fold cross-validation, which is the Federated Learning for Postoperative Segmentation of Treated
+glioblastoma (FL-PoST) pre-segmentation method.
+2. 3D U-Net trained by nnU-Net V2 on post-treatment glioma data acquired by Duke and UCSF using
+f
+ive-fold cross-validation.
+3. 3D SegResNet [24] trained using MONAI3(Medical Open Network for AI) and nn-UNet V2 on
+post-treatment glioma data acquired by Duke and UCSF using five-fold cross-validation.
+4. A 3D proprietary nnU-Net trained by Cortechs.ai (Neuroquant GliomaTM) on pre- and post-treatment
+glioma data from various datasets from the cancer imaging archives (TCIA) [16].
+5. A 3D nnU-Net trained on the UCSF-LPTDG dataset and various TCIA post-treatment glioma
+datasets annotated by Cortechs.ai.
+The five segmentations produced by these networks were combined using the Simultaneous Truth and
+Performance Level Estimation (STAPLE) fusion algorithm [25]. In addition, digital subtraction images
+were created between the T1-Gd and T1 sequences to facilitate the annotation process for radiologists
+1 https://github.com/CCI-Bonn/HD-BET
+2 https://fets-ai.github.io/FL-PoST/
+3 MONAI SegResNet Block
+2024 BraTS Post-Treatment Glioma Challenge
+5
+Fig.2: Data Processing and Annotation Workflow for creating the 2024 BraTS post-treatment glioma
+challenge dataset.
+in cases of more subtle enhancement or confounding areas of T1 intrinsic hyperintensity. This data was
+handed off to radiologists to make the annotation process easier and more efficient.
+2.3 Tumor Annotation Protocol
+The data considered in the 2024 BraTS post-treatment glioma challenge was similar to the paradigm of
+the BraTS 2021-2023 challenge data [6–8,19], though with modifications specific to the post-treatment
+setting. The annotation (Figure 3) of these data followed a pre-defined clinically approved annotation
+protocol (defined by expert neuroradiologists and radiation oncologists). This annotation protocol was
+provided to all clinical annotators, describing in detail instructions on what the segmentations of each
+tumor sub-region should include with numerous examples of more challenging cases4.
+Summary of specific instructions:
+1. Enhancing tissue (ET): This delineates the hyperintense signal on T1-Gd, after excluding the
+vessels. Any areas of thick or nodular enhancement are included in the ET class, though typical
+treatment-related thin linear enhancement along and within resection cavities and along the dura was
+not included in the ET class. A T1-Gd- T1 subtraction image was provided to help identify subtle
+areas of enhancement and to distinguish areas of intrinsic T1 hyperintensity from enhancement.
+2. Non-enhancing tumor core (NETC): This outlines regions appearing dark on both T1 and T1-Gd
+images (denoting necrosis/cysts), and dark regions on T1-Gd that appear brighter on T1 and are not
+otherwise clearly represented by a prior RC.
+3. Surrounding non-enhancing FLAIR hyperintensity (SNFH): This tissue typically includes
+edema and infiltrating tumor. Given the post-treatment nature of the scans, any T2/FLAIR signal
+abnormalities, including radiation-related hyperintensity, gliosis, edema, and non-enhancing tumor,
+were included in the SNFH label. Symmetric or patchy white matter hyperintensities clearly related
+to chronic microvascular ischemic disease or periventricular capping are not included.
+4. Resection cavity (RC): The RC class consists of both recent and chronic resection cavities. Chronic
+resection cavities, which are typically older than 3-6 months, were considered those with signal intensity
+isointense to cerebrospinal fluid on both T1 and T2/FLAIR images. More recent resection cavities
+often contained air, blood, and/or proteinaceous materials, exhibiting variable signal characteristics.
+The annotators were provided with the four mpMRI sequences as well as a T1 contrast subtraction
+(T1-Gd- T1) image and given the flexibility to use their tool of preference for making the segmentations,
+following a hybrid approach where the presegmentations were refined manually. Once the tumor segmen
+tations were refined by the annotators, the approver reviewed the segmentations. Annotators spanned
+across various experience levels and clinical/academic ranks, while the approvers were board-certified
+4 Tumor Annotation Protocol Document
+6
+Correia de Verdier, Saluja & Rudie
+Fig.3: Tumor sub-regions considered in the 2024 BraTS post-treatment glioma challenge. Image panels
+with the tumor sub-regions annotated in the different mpMRI scans and combined segmentations on
+mpMRI. The enhancing tissue (blue) visible on a T1-Gd scan, the non-enhancing tumor core (red) visible
+on a T1-Gd scan, the surrounding non-enhancing FLAIR hyperintensity (green) visible on a FLAIR scan
+and the resection cavity (yellow) visible on a T2 scan. The combined segmentations generating the final
+tumor sub-region labels visible on mpMRI, as provided to the challenge participants: enhancing tissue
+(blue), the surrounding non-enhancing FLAIR hyperintensity (green), the non-enhancing tumor core (red),
+and the resection cavity (yellow).
+neuroradiologists on the organizing committee with prior annotation experience. The approver would
+review the tumor segmentations in tandem with the corresponding MRI scans, and, if the segmentations
+were not of satisfactory quality, would send them back to the annotators for further refinement. This
+iterative approach was followed for all cases until their respective segmentations reached satisfactory
+quality for public availability and were noted as the final ground truth segmentation labels for these scans.
+The test data were annotated and approved by two sets of annotators/approvers to assess inter-rater
+reliability.
+Common errors of automated segmentations (Figure 4): Based on observations, we have identified
+some common errors in automated segmentations. The most typical errors in the current challenge were:
+1. The segmentation of vessels and choroid plexus as ET.
+2. The segmentation of non-enhancing lesions that have intrinsic T1 hyperintensity as ET.
+3. Undersegmentation of SNFH or ET when subtle.
+4. The segmentation of white matter changes from microvascular disease unrelated to treatment as
+SNFH.
+5. The segmentation of RC as NETC or vice versa.
+6. Extension of RC into ventricles or extra-axial spaces.
+3 Performance Evaluation
+The challenge is hosted on the Synapse Platform (Sage Bionetworks). Following the paradigm of algorithmic
+evaluation in machine learning, the data included in the 2024 BraTS post-treatment glioma challenge
+were divided into training (70%), validation (10%), and testing datasets (20%). Challenge participants
+receive ground truth labels exclusively for the training dataset, while the validation dataset is provided
+without any associated ground truth, and the testing dataset remains completely hidden. The evaluation
+metrics used in this challenge are the same metrics from previous BraTS 2023 challenges [26–31].
+In terms of evaluation metrics, we use:
+1. Lesion-wise Dice Similarity Coefficient (DSC), which measures voxelwise segmentation overlap between
+predicted and ground truth segmentations, ignoring true negative voxels.
+2024 BraTS Post-Treatment Glioma Challenge
+7
+Fig.4: Common errors in automated segmentations in the 2024 BraTS post-treatment glioma challenge.
+The top row shows typical segmentation errors, and the bottom row shows manually corrected labels. Color
+codes: blue for enhancing tissue (ET), red for non-enhancing tumor core (NETC), green for surrounding
+non-enhancing FLAIR hyperintensity (SNFH), and yellow for resection cavity (RC). Additional Detailed
+examples are available in the Tumor Annotation Protocol Document.
+2. Lesion-wise 95% Hausdorff distance (HD95), which measures the distance between the center of the
+predicted and ground truth segmentations.
+The lesion-wise DSC5 and lesion-wise HD95 metrics were designed to assess model performance at the
+level of individual lesions rather than across the entire image. This methodology prevents our evaluation
+from favoring models that only detect larger lesions, a limitation often seen with standard DSC. By
+evaluating models on a lesion-by-lesion basis, we can better understand their ability to segment multi-focal
+and multi-centric disease.
+In terms of the assessed and evaluated tumor sub-regions:
+1. ET describes the regions of active tumor as well as nodular areas of enhancement.
+2. NETC denotes necrosis and cysts within the tumor.
+3. SNFH includes edema, infiltrating tumor, and post-treatment changes.
+4. RC consists of both recent and chronic resection cavities and typically contains fluid, blood, air, and/or
+proteinaceous materials.
+5. Tumor core (ET plus NETC) describes what is typically resected during a surgical procedure.
+6. Whole tumor (ET plus SNFH plus NETC) defines the whole extent of the tumor, including the tumor
+core, infiltrating tumor, peritumoral edema and treatment-related changes.
+For ranking of multidimensional outcomes (or metrics), for each team, we will compute the summation
+of their ranks across the average of the metrics described above as a univariate overall summary measure.
+This measure will decide the overall ranking for each specific team. To visualize the results in an intuitive
+fashion, we propose to visualize the outcome via an augmented version of radar plot [32].
+Similar to BraTS 2017-2023 challenges, uncertainties in rankings will be assessed using permutational
+analysis [7]. Performance for the segmentation task will be assessed based on the relative performance
+of each team on each tumor sub-region and for each segmentation measure. These will be combined by
+averaging ranks for the measures, and statistical significance will be evaluated only for the segmentation
+performance measures and will be quantified by permutation the relative ranks for each segmentation
+measure and sub-region per subject of the testing data.
+5 https://github.com/rachitsaluja/BraTS-2023-Metrics
+8
+Correia de Verdier, Saluja & Rudie
+4 Discussion
+Assessment of diffuse glioma treatment response is challenging given the complex appearance on MRI after
+treatment. Automated segmentation of post-treatment diffuse glioma has significant potential to increase
+workflow efficiency with more rapid and accurate volumetric assessments for treatment planning [11,15].
+The 2024 BraTS post-treatment glioma challenge differs from previous BraTS glioma challenges as it
+consists of an entirely new dataset of exclusively post-treatment diffuse gliomas and includes a novel tissue
+class, the RC. The aim of the 2024 BraTS post-treatment glioma challenge will be to identify current
+state-of-the-art segmentation algorithms for post-treatment gliomas, and hence target a more clinically
+relevant question of monitoring tumor progression.
+Prior studies in post-treatment glioma have shown slightly lower performance than for pre-treatment
+glioma regarding segmentations of large areas of abnormal FLAIR signal and areas of ET [9–14]. However,
+smaller areas of contrast enhancement still remain challenging, and many of these studies have not included
+the RC as a separate label. Providing labeled segmentations of the RC is important for correct therapy
+planning, especially for patients receiving adjuvant radiotherapy after surgical resection [33,34].
+Automated segmentation of post-treatment diffuse glioma tumor subregions has significant potential
+to increase workflow efficiency for radiologists, neuro-oncologists, radiation oncologists, and neurosurgeons
+[9,15,35]. Given the significant effort required to annotate multilabel tissue classes in the post-treatment
+setting, the release of this dataset, which includes expert-voxelwise segmentations of tumor subregions,
+will support future studies seeking to validate automated segmentation tools for post-treatment diffuse
+gliomas.
+Although efforts were made during challenge design and dataset preparation there are limitations to
+this study that should be mentioned. The annotator-approval model for manual segmentation corrections,
+while consistent with prior BraTS challenges [8], does not address inter-observer variability. To mitigate
+this variability, annotators received written instructions and an expert reviewer evaluated all segmentations
+prior to their inclusion in the dataset. To quantify this variability in this dataset, the test set was annotated
+and approved by two sets of annotators/approvers.
+There are several ways to improve and expand future BraTS glioma challenges. The annotation
+protocol combines abnormal signals related to residual/recurrent tumor and post-treatment changes due
+to overlapping imaging features. Confidently distinguishing these entities is a challenging clinical task,
+which becomes even more difficult in the context of this dataset without relevant treatment history,
+prior imaging, or advanced imaging (diffusion and perfusion). Thus, future challenges would need to
+incorporate longitudinal and multimodal data in order to tackle the crucial issue of distinguishing
+between residual/recurrent enhancing and infiltrative tumor from edema, gliosis, granulation tissue and
+pseudoprogression. Such a model could significantly aid in developing optimal patient management plans.
+Another challenge lies in identifying specific imaging features that can accurately anticipate responses
+to different treatments. Given its non-invasive nature, MRI is widely used in neuro-oncology practice
+for response evaluation, typically by measuring tumor size before and after treatment. However, because
+response patterns can be complex and heterogeneous, this approach does not always lead to an accurate
+assessment of the underlying biological response. Creating a model tailored for this task would require
+adding more clinical information to the dataset. By developing such a model, clinicians could potentially
+gain valuable insights into the disease’s progression and tailor treatment strategies accordingly.
+5 Conclusion
+The objective of the 2024 BraTS post-treatment glioma challenge is to establish a benchmark and define
+a community standard for automated segmentation on post-treatment MRI, utilizing the largest, publicly
+available, expert-annotated post-treatment glioma MRI dataset. The developed state-of-the-art models
+will provide a crucial tool for objectively assessing residual tumor volume for follow-up examinations and
+treatment planning that has the potential to improve patient management and outcomes. Additionally,
+they will lay the foundation for future studies aimed at identifying tumor subtypes, assessing aggressiveness,
+and predicting recurrence risk based solely on MRI findings.
+Acknowledgments
+2024 BraTS Post-Treatment Glioma Challenge
+9
+The success of any challenge in the medical domain depends on the development of a large and well-curated
+dataset. We express our gratitude to all data contributors, annotators, and approvers for their dedication
+and effort.
+References
+1. Q. T. Ostrom, M. Price, C. Neff, G. Cioffi, K. A. Waite, C. Kruchko, and J. S. Barnholtz-Sloan, “Cbtrus
+statistical report: primary brain and other central nervous system tumors diagnosed in the united states in
+2016—2020,” Neuro-oncology, vol. 25, no. Supplement 4, pp. iv1–iv99, 2023.
+2. WHO Classification of Tumours Editorial Board, World Health Organization, and International Agency for
+Research on Cancer, WHO Classification of Tumours: Central Nervous System Tumours. Lyon: International
+Agency for Research on Cancer, 5 ed., 2021.
+3. R. Stupp, W. P. Mason, M. J. Van Den Bent, M. Weller, B. Fisher, M. J. Taphoorn, K. Belanger, A. A.
+Brandes, C. Marosi, U. Bogdahn, et al., “Radiotherapy plus concomitant and adjuvant temozolomide for
+glioblastoma,” New England journal of medicine, vol. 352, no. 10, pp. 987–996, 2005.
+4. K. V. Hoebel, C. P. Bridge, S. Ahmed, O. Akintola, C. Chung, R. Y. Huang, J. M. Johnson, A. Kim, K. I.
+Ly, K. Chang, et al., “Expert-centered evaluation of deep learning algorithms for brain tumor segmentation,”
+Radiology: Artificial Intelligence, vol. 6, no. 1, p. e220231, 2023.
+5. K. Clark, B. Vendt, K. Smith, J. Freymann, J. Kirby, P. Koppel, S. Moore, S. Phillips, D. Maffitt, M. Pringle,
+et al., “The cancer imaging archive (tcia): maintaining and operating a public information repository,” Journal
+of digital imaging, vol. 26, pp. 1045–1057, 2013.
+6. B. H. Menze, A. Jakab, S. Bauer, J. Kalpathy-Cramer, K. Farahani, J. Kirby, Y. Burren, N. Porz, J. Slotboom,
+R. Wiest, et al., “The multimodal brain tumor image segmentation benchmark (brats),” IEEE transactions
+on medical imaging, vol. 34, no. 10, pp. 1993–2024, 2014.
+7. S. Bakas, M. Reyes, A. Jakab, S. Bauer, M. Rempfler, A. Crimi, R. T. Shinohara, C. Berger, S. M. Ha,
+M. Rozycki, et al., “Identifying the best machine learning algorithms for brain tumor segmentation, progression
+assessment, and overall survival prediction in the brats challenge,” arXiv preprint arXiv:1811.02629, 2018.
+8. U. Baid, S. Ghodasara, S. Mohan, M. Bilello, E. Calabrese, E. Colak, K. Farahani, J. Kalpathy-Cramer, F. C.
+Kitamura, S. Pati, et al., “The rsna-asnr-miccai brats 2021 benchmark on brain tumor segmentation and
+radiogenomic classification,” arXiv preprint arXiv:2107.02314, 2021.
+9. P. Kickingereder, F. Isensee, I. Tursunova, J. Petersen, U. Neuberger, D. Bonekamp, G. Brugnara, M. Schell,
+T. Kessler, M. Foltyn, et al., “Automated quantitative tumour response assessment of mri in neuro-oncology
+with artificial neural networks: a multicentre, retrospective study,” The Lancet Oncology, vol. 20, no. 5,
+pp. 728–740, 2019.
+10. K. Chang, A. L. Beers, H. X. Bai, J. M. Brown, K. I. Ly, X. Li, J. T. Senders, V. K. Kavouridis, A. Boaro, C. Su,
+et al., “Automatic assessment of glioma burden: a deep learning algorithm for fully automated volumetric and
+bidimensional measurement,” Neuro-oncology, vol. 21, no. 11, pp. 1412–1422, 2019.
+11. J. D. Rudie, E. Calabrese, R. Saluja, D. Weiss, J. B. Colby, S. Cha, C. P. Hess, A. M. Rauschecker, L. P. Sugrue,
+and J. E. Villanueva-Meyer, “Longitudinal assessment of posttreatment diffuse glioma tissue volumes with
+three-dimensional convolutional neural networks,” Radiology: Artificial Intelligence, vol. 4, no. 5, p. e210243,
+2022.
+12. E. Lotan, B. Zhang, S. Dogra, W. Wang, D. Carbone, G. Fatterpekar, E. Oermann, and Y. Lui, “Development
+and practical implementation of a deep learning–based pipeline for automated pre-and postoperative glioma
+segmentation,” American Journal of Neuroradiology, vol. 43, no. 1, pp. 24–32, 2022.
+13. M. Ghaffari, G. Samarasinghe, M. Jameson, F. Aly, L. Holloway, P. Chlap, E.-S. Koh, A. Sowmya, and
+R. Oliver, “Automated post-operative brain tumour segmentation: A deep learning model based on transfer
+learning from pre-operative images,” Magnetic resonance imaging, vol. 86, pp. 28–36, 2022.
+14. P. J. Sørensen, J. F. Carlsen, V. A. Larsen, F. L. Andersen, C. N. Ladefoged, M. B. Nielsen, H. S. Poulsen,
+and A. E. Hansen, “Evaluation of the hd-glio deep learning algorithm for brain tumour segmentation on
+postoperative mri,” Diagnostics, vol. 13, no. 3, p. 363, 2023.
+15. P. Vollmuth, M. Foltyn, R. Y. Huang, N. Galldiks, J. Petersen, F. Isensee, M. J. van den Bent, F. Barkhof,
+J. E. Park, Y. W. Park, et al., “Artificial intelligence (ai)-based decision support improves reproducibility of
+tumor response assessment in neuro-oncology: an international multi-reader study,” Neuro-oncology, vol. 25,
+no. 3, pp. 533–543, 2023.
+16. S. Baig, I. Vidic, G. M. Mastorakos, R. X. Smith, N. White, S. Bash, A. M. Dale, C. R. McDonald, T. Beaumont,
+T. M. Seibert, J. Hattangadi-Gluth, S. Kesari, N. Farid, and J. D. Rudie, “Segmentation of Pre- and Post
+Treatment Diffuse Glioma Tissue Subregions Including Resection Cavities,” In Revision at Neuro-Oncology
+Advances, 2024.
+17. B. K.Fields, E. Calabrese, J. Mongan, S. Cha, C. P. Hess, L. P. Sugrue, S. M. Chang, T. L. Luks, J. E. Villanueva
+Meyer, A. M. Rauschecker, and J. D. Rudie, “The University of California, San Francisco Longitudinal Post
+Treatment Diffuse Glioma (UCSF-ALPTDG) MRI Dataset.,” In Revision at Radiology: Artificial Intelligence,
+2024.
+10
+Correia de Verdier, Saluja & Rudie
+18. S. Cepeda, S. Garc´ıa-Garc´ıa, I. Arrese, F. Herrero, T. Escudero, T. Zamora, and R. Sarabia, “The r´ıo hortega
+university hospital glioblastoma dataset: A comprehensive collection of preoperative, early postoperative and
+recurrence mri scans (rhuh-gbm),” Data in Brief, vol. 50, p. 109617, 2023.
+19. S. Bakas, H. Akbari, A. Sotiras, M. Bilello, M. Rozycki, J. S. Kirby, J. B. Freymann, K. Farahani, and
+C. Davatzikos, “Advancing the cancer genome atlas glioma mri collections with expert segmentation labels
+and radiomic features,” Scientific data, vol. 4, no. 1, pp. 1–13, 2017.
+20. R. W. Cox, J. Ashburner, H. Breman, K. Fissell, C. Haselgrove, C. J. Holmes, J. L. Lancaster, D. E. Rex,
+S. M. Smith, J. B. Woodward, et al., “A (sort of) new image data format standard: Nifti-1,” in 10th Annual
+Meeting of the Organization for Human Brain Mapping, vol. 22, p. 01, 2004.
+21. F. Isensee, M. Schell, I. Pflueger, G. Brugnara, D. Bonekamp, U. Neuberger, A. Wick, H.-P. Schlemmer,
+S. Heiland, W. Wick, et al., “Automated brain extraction of multisequence mri using artificial neural networks,”
+Human brain mapping, vol. 40, no. 17, pp. 4952–4964, 2019.
+22. S. Pati, A. Singh, S. Rathore, A. Gastounioti, M. Bergman, P. Ngo, S. M. Ha, D. Bounias, J. Minock,
+G. Murphy, et al., “The cancer imaging phenomics toolkit (captk): technical overview,” in Brainlesion: Glioma,
+Multiple Sclerosis, Stroke and Traumatic Brain Injuries: 5th International Workshop, BrainLes 2019, Held
+in Conjunction with MICCAI 2019, Shenzhen, China, October 17, 2019, Revised Selected Papers, Part II 5,
+pp. 380–394, Springer, 2020.
+23. F. Isensee, P. F. Jaeger, S. A. Kohl, J. Petersen, and K. H. Maier-Hein, “nnu-net: a self-configuring method
+for deep learning-based biomedical image segmentation,” Nature methods, vol. 18, no. 2, pp. 203–211, 2021.
+24. A. Myronenko, M. M. R. Siddiquee, D. Yang, Y. He, and D. Xu, “Automated head and neck tumor segmentation
+from 3d pet/ct,” arXiv preprint arXiv:2209.10809, 2022.
+25. T. Rohlfing, D. B. Russakoff, and C. R. Maurer, “Performance-based classifier combination in atlas-based
+image segmentation using expectation-maximization parameter estimation,” IEEE transactions on medical
+imaging, vol. 23, no. 8, pp. 983–994, 2004.
+26. A. F. Kazerooni, N. Khalili, X. Liu, D. Haldar, Z. Jiang, S. M. Anwar, J. Albrecht, M. Adewole, U. Anazodo,
+H. Anderson, et al., “The brain tumor segmentation (brats) challenge 2023: Focus on pediatrics (cbtn-connect
+dipgr-asnr-miccai brats-peds),” ArXiv, 2023.
+27. A. W. Moawad, A. Janas, U. Baid, D. Ramakrishnan, L. Jekel, K. Krantchev, H. Moy, R. Saluja, K. Osenberg,
+K. Wilms, et al., “The brain tumor segmentation (brats-mets) challenge 2023: Brain metastasis segmentation
+on pre-treatment mri,” ArXiv, 2023.
+28. D. LaBella, M. Adewole, M. Alonso-Basanta, T. Altes, S. M. Anwar, U. Baid, T. Bergquist, R. Bhalerao,
+S. Chen, V. Chung, et al., “The asnr-miccai brain tumor segmentation (brats) challenge 2023: Intracranial
+meningioma,” arXiv preprint arXiv:2305.07642, 2023.
+29. M. Adewole, J. D. Rudie, A. Gbdamosi, O. Toyobo, C. Raymond, D. Zhang, O. Omidiji, R. Akinola, M. A.
+Suwaid, A. Emegoakor, et al., “The brain tumor segmentation (brats) challenge 2023: Glioma segmentation in
+sub-saharan africa patient population (brats-africa),” ArXiv, 2023.
+30. D. LaBella, U. Baid, O. Khanna, S. McBurney-Lin, R. McLean, P. Nedelec, A. Rashid, N. H. Tahon, T. Altes,
+R. Bhalerao, et al., “Analysis of the brats 2023 intracranial meningioma segmentation challenge,” arXiv
+preprint arXiv:2405.09787, 2024.
+31. D. LaBella, O. Khanna, S. McBurney-Lin, R. Mclean, P. Nedelec, A. S. Rashid, N. h. Tahon, T. Altes,
+U. Baid, R. Bhalerao, et al., “A multi-institutional meningioma mri dataset for automated multi-sequence
+image segmentation,” Scientific Data, vol. 11, no. 1, p. 496, 2024.
+32. R. Duan, J. Tong, L. Lin, L. Levine, M. Sammel, J. Stoddard, T. Li, C. H. Schmid, H. Chu, and Y. Chen,
+“Palm: Patient-centered treatment ranking via large-scale multivariate network meta-analysis,” The Annals of
+Applied Statistics, vol. 17, no. 1, pp. 815–837, 2023.
+33. M. Niyazi, N. Andratschke, M. Bendszus, A. J. Chalmers, S. C. Erridge, N. Galldiks, F. J. Lagerwaard,
+P. Navarria, P. M. af Rosensch¨old, U. Ricardi, et al., “Estro-eano guideline on target delineation and
+radiotherapy details for glioblastoma,” Radiotherapy and Oncology, vol. 184, p. 109663, 2023.
+34. E. Ermi¸s, A. Jungo, R. Poel, M. Blatti-Moreno, R. Meier, U. Knecht, D. M. Aebersold, M. K. Fix, P. Manser,
+M. Reyes, et al., “Fully automated brain resection cavity delineation for radiation target volume definition in
+glioblastoma patients using deep learning,” Radiation oncology, vol. 15, pp. 1–10, 2020.
+35. J. D. Rudie, A. M. Rauschecker, R. N. Bryan, C. Davatzikos, and S. Mohan, “Emerging applications of
+artificial intelligence in neuro-oncology,” Radiology, vol. 290, no. 3, pp. 607–618, 2019.

@@ -123,7 +123,7 @@ def _brats_label_transform(dataset: str) -> transforms.MapTransform:
             func=lambda x: torch.stack(
                 [
                     (x == 1) | (x == 3),                         # TC : NETC + ET
-                    (x == 1) | (x == 2) | (x == 3) | (x == 4),  # WT : NETC + SNFH + ET + RC
+                    (x == 1) | (x == 2) | (x == 3),              # WT : NETC + SNFH + ET
                     x == 3,                                       # ET
                 ],
                 dim=0,
