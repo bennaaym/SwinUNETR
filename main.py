@@ -99,6 +99,18 @@ parser.add_argument(
          "brats2023: ET=label3. "
          "brats2024: ET=label3, RC=label4 (RC included in WT).",
 )
+parser.add_argument(
+    "--drop_channel",
+    type=int,
+    default=-1,
+    help="Missing-modality evaluation: after loading, zero this input channel (0–3). "
+         "-1 = keep all channels. BraTS multi-file JSON order: 0=t1n, 1=t1c, 2=t2w, 3=t2f.",
+)
+parser.add_argument(
+    "--eval_only",
+    action="store_true",
+    help="Run a single validation pass and exit (no training). Use with --resume_ckpt or --checkpoint.",
+)
 
 
 def main():
@@ -127,6 +139,8 @@ def main_worker(gpu, args):
     torch.cuda.set_device(args.gpu)
     torch.backends.cudnn.benchmark = True
     args.test_mode = False
+    if args.drop_channel >= 0 and args.drop_channel >= args.in_channels:
+        raise ValueError(f"--drop_channel ({args.drop_channel}) must be < --in_channels ({args.in_channels})")
     loader = get_loader(args)
     print(args.rank, " gpu", args.gpu)
     if args.rank == 0:
@@ -143,6 +157,9 @@ def main_worker(gpu, args):
         feature_size=args.feature_size,
         use_checkpoint=args.use_checkpoint,
     )
+
+    if args.eval_only and not args.resume_ckpt and args.checkpoint is None:
+        raise ValueError("--eval_only requires weights: set --resume_ckpt (and --pretrained_dir/--pretrained_model_name) or --checkpoint")
 
     if args.resume_ckpt:
         model_dict = torch.load(pretrained_pth)["state_dict"]

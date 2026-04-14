@@ -25,6 +25,18 @@ from utils.utils import AverageMeter, distributed_all_gather
 from monai.data import decollate_batch
 
 
+def _apply_missing_modality_dropout(data, args):
+    """Zero selected input channels to simulate missing modalities (after normalize, on GPU)."""
+    dc = getattr(args, "drop_channel", -1)
+    if dc is None or dc < 0:
+        return data
+    in_ch = getattr(args, "in_channels", data.shape[1])
+    if dc >= in_ch:
+        raise ValueError(f"drop_channel {dc} must be < in_channels {in_ch}")
+    data[:, dc] = 0
+    return data
+
+
 def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args):
     model.train()
     start_time = time.time()
@@ -75,6 +87,7 @@ def val_epoch(model, loader, epoch, acc_func, args, model_inferer=None, post_sig
         for idx, batch_data in enumerate(loader):
             data, target = batch_data["image"], batch_data["label"]
             data, target = data.cuda(args.rank), target.cuda(args.rank)
+            data = _apply_missing_modality_dropout(data, args)
             with autocast(enabled=args.amp):
                 logits = model_inferer(data)
             val_labels_list = decollate_batch(target)
@@ -139,6 +152,43 @@ def run_training(
     post_pred=None,
     semantic_classes=None,
 ):
+    if getattr(args, "eval_only", False):
+        if args.rank == 0:
+            dc = getattr(args, "drop_channel", -1)
+            if dc is not None and dc >= 0:
+                print(
+                    "Eval-only: missing-modality simulation — zeroing input channel {} "
+                    "(0=t1n, 1=t1c, 2=t2w, 3=t2f for typical BraTS GLI JSON order)".format(dc)
+                )
+            else:
+                print("Eval-only: full modalities (no channel zeroing)")
+        if args.distributed:
+            torch.distributed.barrier()
+        epoch_time = time.time()
+        val_acc = val_epoch(
+            model,
+            val_loader,
+            epoch=0,
+            acc_func=acc_func,
+            model_inferer=model_inferer,
+            args=args,
+            post_sigmoid=post_sigmoid,
+            post_pred=post_pred,
+        )
+        if args.rank == 0:
+            print(
+                "Final validation stats (eval only) 0/{}".format(max(args.max_epochs - 1, 0)),
+                ", Dice_TC:",
+                val_acc[0],
+                ", Dice_WT:",
+                val_acc[1],
+                ", Dice_ET:",
+                val_acc[2],
+                ", time {:.2f}s".format(time.time() - epoch_time),
+            )
+            print("Mean Val Dice (eval only): {:.6f}".format(float(np.mean(val_acc))))
+        return float(np.mean(val_acc))
+
     writer = None
     if args.logdir is not None and args.rank == 0:
         writer = SummaryWriter(log_dir=args.logdir)
@@ -149,6 +199,11 @@ def run_training(
         scaler = GradScaler()
     val_acc_max = 0.0
     last_val_acc = np.zeros(3)
+    if args.rank == 0 and getattr(args, "drop_channel", -1) >= 0:
+        print(
+            "NOTE: --drop_channel is set: validation uses missing-modality input; "
+            "training still uses all channels. Use --drop_channel -1 for standard val Dice."
+        )
     for epoch in range(start_epoch, args.max_epochs):
         if args.distributed:
             train_loader.sampler.set_epoch(epoch)
