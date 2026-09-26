@@ -9,8 +9,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
-import pdb
 import shutil
 import time
 
@@ -20,33 +20,37 @@ import torch.nn.parallel
 import torch.utils.data.distributed
 from tensorboardX import SummaryWriter
 from torch.cuda.amp import GradScaler, autocast
+from utils.modality import apply_fixed_modality_mask, apply_random_modality_mask
 from utils.utils import AverageMeter, distributed_all_gather
 
 from monai.data import decollate_batch
 
 
-def _apply_missing_modality_dropout(data, args):
-    """Zero selected input channels to simulate missing modalities (after normalize, on GPU)."""
+def _legacy_validation_mask(args):
     dc = getattr(args, "drop_channel", -1)
     if dc is None or dc < 0:
-        return data
-    in_ch = getattr(args, "in_channels", data.shape[1])
-    if dc >= in_ch:
-        raise ValueError(f"drop_channel {dc} must be < in_channels {in_ch}")
-    data[:, dc] = 0
-    return data
+        return None
+    mask = [1] * getattr(args, "in_channels", 4)
+    mask[dc] = 0
+    return mask
 
 
 def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args):
     model.train()
     start_time = time.time()
     run_loss = AverageMeter()
+    mask_counts = {mask["name"]: 0 for mask in getattr(args, "missing_modality", {}).get("training_masks", [])}
     for idx, batch_data in enumerate(loader):
         if isinstance(batch_data, list):
             data, target = batch_data
         else:
             data, target = batch_data["image"], batch_data["label"]
         data, target = data.cuda(args.rank), target.cuda(args.rank)
+        data, batch_mask_counts = apply_random_modality_mask(
+            data, getattr(args, "missing_modality", {"enabled": False})
+        )
+        for name, count in batch_mask_counts.items():
+            mask_counts[name] += count
         for param in model.parameters():
             param.grad = None
         with autocast(enabled=args.amp):
@@ -75,10 +79,32 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args):
         start_time = time.time()
     for param in model.parameters():
         param.grad = None
+    if getattr(args, "missing_modality", {}).get("enabled", False):
+        names = [mask["name"] for mask in args.missing_modality["training_masks"]]
+        count_tensor = torch.tensor([mask_counts[name] for name in names], device=data.device, dtype=torch.long)
+        if args.distributed:
+            torch.distributed.all_reduce(count_tensor, op=torch.distributed.ReduceOp.SUM)
+        if args.rank == 0:
+            total = count_tensor.sum().item()
+            print("Training modality-mask distribution:")
+            for name, count in zip(names, count_tensor.cpu().tolist()):
+                percentage = 100.0 * count / total if total else 0.0
+                print("  {:8s} count={:6d} ({:6.2f}%)".format(name, count, percentage))
     return run_loss.avg
 
 
-def val_epoch(model, loader, epoch, acc_func, args, model_inferer=None, post_sigmoid=None, post_pred=None):
+def val_epoch(
+    model,
+    loader,
+    epoch,
+    acc_func,
+    args,
+    model_inferer=None,
+    post_sigmoid=None,
+    post_pred=None,
+    modality_mask=None,
+    condition_name="all",
+):
     model.eval()
     start_time = time.time()
     run_acc = AverageMeter()
@@ -87,7 +113,8 @@ def val_epoch(model, loader, epoch, acc_func, args, model_inferer=None, post_sig
         for idx, batch_data in enumerate(loader):
             data, target = batch_data["image"], batch_data["label"]
             data, target = data.cuda(args.rank), target.cuda(args.rank)
-            data = _apply_missing_modality_dropout(data, args)
+            if modality_mask is not None:
+                data = apply_fixed_modality_mask(data, modality_mask)
             with autocast(enabled=args.amp):
                 logits = model_inferer(data)
             val_labels_list = decollate_batch(target)
@@ -111,7 +138,7 @@ def val_epoch(model, loader, epoch, acc_func, args, model_inferer=None, post_sig
                 Dice_WT = run_acc.avg[1]
                 Dice_ET = run_acc.avg[2]
                 print(
-                    "Val {}/{} {}/{}".format(epoch, args.max_epochs, idx, len(loader)),
+                    "Val [{}] {}/{} {}/{}".format(condition_name, epoch, args.max_epochs, idx, len(loader)),
                     ", Dice_TC:",
                     Dice_TC,
                     ", Dice_WT:",
@@ -123,6 +150,81 @@ def val_epoch(model, loader, epoch, acc_func, args, model_inferer=None, post_sig
             start_time = time.time()
 
     return run_acc.avg
+
+
+def _post_training_validation_conditions(args):
+    if getattr(args, "evaluate_modality_masks_after_training", False):
+        return list(args.validation_modality_masks.items())
+    legacy_mask = _legacy_validation_mask(args)
+    return [("all" if legacy_mask is None else f"drop_channel_{args.drop_channel}", legacy_mask)]
+
+
+def _training_validation_condition(args):
+    name = getattr(args, "training_validation_mask", "all")
+    masks = getattr(args, "validation_modality_masks", {})
+    if name in masks:
+        return name, masks[name]
+    legacy_mask = _legacy_validation_mask(args)
+    return ("all" if legacy_mask is None else f"drop_channel_{args.drop_channel}", legacy_mask)
+
+
+def validate_modality_conditions(
+    model, loader, epoch, acc_func, args, model_inferer, post_sigmoid, post_pred, conditions=None
+):
+    if conditions is None:
+        conditions = _post_training_validation_conditions(args)
+    results = {}
+    for name, mask in conditions:
+        results[name] = val_epoch(
+            model,
+            loader,
+            epoch=epoch,
+            acc_func=acc_func,
+            model_inferer=model_inferer,
+            args=args,
+            post_sigmoid=post_sigmoid,
+            post_pred=post_pred,
+            modality_mask=mask,
+            condition_name=name,
+        )
+    return results
+
+
+def _metrics_record(epoch, results):
+    record = {"epoch": epoch}
+    for name, values in results.items():
+        record[name] = {
+            "ET": float(values[2]),
+            "TC": float(values[0]),
+            "WT": float(values[1]),
+            "mean": float(np.mean(values)),
+        }
+    return record
+
+
+def _log_validation_summary(epoch, results, args):
+    for name, values in results.items():
+        print(
+            "Validation summary [{}] {}/{}: ET={:.6f}, TC={:.6f}, WT={:.6f}, mean={:.6f}".format(
+                name,
+                epoch,
+                max(args.max_epochs - 1, 0),
+                values[2],
+                values[0],
+                values[1],
+                np.mean(values),
+            )
+        )
+
+
+def _save_validation_metrics(epoch, results, args, filename=None):
+    metrics_dir = os.path.join(args.logdir, "metrics")
+    os.makedirs(metrics_dir, exist_ok=True)
+    filename = filename or "epoch_{:04d}.json".format(epoch)
+    path = os.path.join(metrics_dir, filename)
+    with open(path, "w", encoding="utf-8") as stream:
+        json.dump(_metrics_record(epoch, results), stream, indent=2)
+    print("Saved validation metrics", path)
 
 
 def save_checkpoint(model, epoch, args, filename="model.pt", best_acc=0, optimizer=None, scheduler=None):
@@ -155,7 +257,9 @@ def run_training(
     if getattr(args, "eval_only", False):
         if args.rank == 0:
             dc = getattr(args, "drop_channel", -1)
-            if dc is not None and dc >= 0:
+            if getattr(args, "evaluate_modality_masks_after_training", False):
+                print("Eval-only: evaluating configured deterministic modality masks")
+            elif dc is not None and dc >= 0:
                 print(
                     "Eval-only: missing-modality simulation — zeroing input channel {} "
                     "(0=t1n, 1=t1c, 2=t2w, 3=t2f for typical BraTS GLI JSON order)".format(dc)
@@ -165,29 +269,18 @@ def run_training(
         if args.distributed:
             torch.distributed.barrier()
         epoch_time = time.time()
-        val_acc = val_epoch(
-            model,
-            val_loader,
-            epoch=0,
-            acc_func=acc_func,
-            model_inferer=model_inferer,
-            args=args,
-            post_sigmoid=post_sigmoid,
-            post_pred=post_pred,
+        validation_results = validate_modality_conditions(
+            model, val_loader, 0, acc_func, args, model_inferer, post_sigmoid, post_pred
         )
         if args.rank == 0:
-            print(
-                "Final validation stats (eval only) 0/{}".format(max(args.max_epochs - 1, 0)),
-                ", Dice_TC:",
-                val_acc[0],
-                ", Dice_WT:",
-                val_acc[1],
-                ", Dice_ET:",
-                val_acc[2],
-                ", time {:.2f}s".format(time.time() - epoch_time),
-            )
-            print("Mean Val Dice (eval only): {:.6f}".format(float(np.mean(val_acc))))
-        return float(np.mean(val_acc))
+            _log_validation_summary(0, validation_results, args)
+            print("Evaluation time {:.2f}s".format(time.time() - epoch_time))
+            if args.config is not None:
+                _save_validation_metrics(0, validation_results, args)
+        selection = getattr(args, "selection_condition", "all")
+        if selection not in validation_results:
+            selection = next(iter(validation_results))
+        return float(np.mean(validation_results[selection]))
 
     writer = None
     if args.logdir is not None and args.rank == 0:
@@ -197,7 +290,7 @@ def run_training(
     scaler = None
     if args.amp:
         scaler = GradScaler()
-    val_acc_max = 0.0
+    val_acc_max = -float("inf") if getattr(args, "evaluate_modality_masks_after_training", False) else 0.0
     last_val_acc = np.zeros(3)
     if args.rank == 0 and getattr(args, "drop_channel", -1) >= 0:
         print(
@@ -229,24 +322,29 @@ def run_training(
             if args.distributed:
                 torch.distributed.barrier()
             epoch_time = time.time()
-            val_acc = val_epoch(
+            validation_results = validate_modality_conditions(
                 model,
                 val_loader,
-                epoch=epoch,
-                acc_func=acc_func,
-                model_inferer=model_inferer,
-                args=args,
-                post_sigmoid=post_sigmoid,
-                post_pred=post_pred,
+                epoch,
+                acc_func,
+                args,
+                model_inferer,
+                post_sigmoid,
+                post_pred,
+                conditions=[_training_validation_condition(args)],
             )
 
             if args.rank == 0:
+                selection = getattr(args, "selection_condition", "all")
+                if selection not in validation_results:
+                    selection = next(iter(validation_results))
+                val_acc = validation_results[selection]
                 Dice_TC = val_acc[0]
                 Dice_WT = val_acc[1]
                 Dice_ET = val_acc[2]
                 last_val_acc = val_acc
                 print(
-                    "Final validation stats {}/{}".format(epoch, args.max_epochs - 1),
+                    "Final validation stats [{}] {}/{}".format(selection, epoch, args.max_epochs - 1),
                     ", Dice_TC:",
                     Dice_TC,
                     ", Dice_WT:",
@@ -259,9 +357,20 @@ def run_training(
                 if writer is not None:
                     writer.add_scalar("Mean_Val_Dice", np.mean(val_acc), epoch)
                     if semantic_classes is not None:
-                        for val_channel_ind in range(len(semantic_classes)):
-                            if val_channel_ind < val_acc.size:
-                                writer.add_scalar(semantic_classes[val_channel_ind], val_acc[val_channel_ind], epoch)
+                        for index, metric_name in enumerate(semantic_classes):
+                            if index < val_acc.size:
+                                writer.add_scalar(metric_name, val_acc[index], epoch)
+                    for condition, condition_acc in validation_results.items():
+                        writer.add_scalar(f"validation/{condition}/mean_dice", np.mean(condition_acc), epoch)
+                        if semantic_classes is not None:
+                            for index, metric_name in enumerate(semantic_classes):
+                                if index < condition_acc.size:
+                                    writer.add_scalar(
+                                        f"validation/{condition}/{metric_name}", condition_acc[index], epoch
+                                    )
+                if args.config is not None:
+                    _save_validation_metrics(epoch, validation_results, args)
+                _log_validation_summary(epoch, validation_results, args)
                 val_avg_acc = np.mean(val_acc)
                 if val_avg_acc > val_acc_max:
                     print("new best ({:.6f} --> {:.6f}). ".format(val_acc_max, val_avg_acc))
@@ -279,6 +388,41 @@ def run_training(
 
         if scheduler is not None:
             scheduler.step()
+
+    if getattr(args, "evaluate_modality_masks_after_training", False):
+        if args.distributed:
+            torch.distributed.barrier()
+        best_checkpoint_path = os.path.join(args.logdir, "model.pt")
+        if not os.path.isfile(best_checkpoint_path):
+            raise FileNotFoundError(
+                "Post-training modality evaluation requires the best checkpoint at "
+                f"'{best_checkpoint_path}'"
+            )
+        checkpoint = torch.load(best_checkpoint_path, map_location="cpu")
+        checkpoint_model = model.module if args.distributed else model
+        checkpoint_model.load_state_dict(checkpoint["state_dict"])
+        best_epoch = int(checkpoint.get("epoch", args.max_epochs - 1))
+        if args.rank == 0:
+            print(
+                "Loaded best full-modality checkpoint for post-training evaluation: "
+                f"epoch={best_epoch}, mean_dice={float(checkpoint.get('best_acc', val_acc_max)):.6f}"
+            )
+        post_training_results = validate_modality_conditions(
+            model,
+            val_loader,
+            best_epoch,
+            acc_func,
+            args,
+            model_inferer,
+            post_sigmoid,
+            post_pred,
+        )
+        if args.rank == 0:
+            print("Post-training deterministic modality evaluation (best checkpoint):")
+            _log_validation_summary(best_epoch, post_training_results, args)
+            _save_validation_metrics(
+                best_epoch, post_training_results, args, filename="post_training_best_checkpoint.json"
+            )
 
     print("Training Finished !, Best Accuracy: ", val_acc_max)
 

@@ -1,0 +1,224 @@
+"""YAML configuration helpers for the training entry point."""
+
+import math
+import os
+
+import yaml
+
+
+EXPECTED_CHANNEL_ORDER = ["t1n", "t1c", "t2w", "t2f"]
+EXPECTED_B1_MASKS = {
+    "all": [1, 1, 1, 1],
+    "no_t1n": [0, 1, 1, 1],
+    "no_t1c": [1, 0, 1, 1],
+    "no_t2w": [1, 1, 0, 1],
+    "no_t2f": [1, 1, 1, 0],
+}
+
+
+_SECTION_ARGUMENTS = {
+    "experiment": {"fold": "fold", "name": "experiment_name", "seed": "seed"},
+    "data": {"dataset": "dataset", "data_dir": "data_dir", "json_list": "json_list"},
+    "output": {"logdir": "logdir"},
+    "training": {
+        "max_epochs": "max_epochs",
+        "batch_size": "batch_size",
+        "workers": "workers",
+        "optim_lr": "optim_lr",
+        "optim_name": "optim_name",
+        "reg_weight": "reg_weight",
+        "momentum": "momentum",
+        "noamp": "noamp",
+        "lrschedule": "lrschedule",
+        "warmup_epochs": "warmup_epochs",
+        "squared_dice": "squared_dice",
+    },
+    "model": {
+        "feature_size": "feature_size",
+        "in_channels": "in_channels",
+        "out_channels": "out_channels",
+        "roi_x": "roi_x",
+        "roi_y": "roi_y",
+        "roi_z": "roi_z",
+        "use_checkpoint": "use_checkpoint",
+        "dropout_rate": "dropout_rate",
+        "dropout_path_rate": "dropout_path_rate",
+    },
+    "validation": {
+        "val_every": "val_every",
+        "sw_batch_size": "sw_batch_size",
+        "infer_overlap": "infer_overlap",
+    },
+    "checkpoint": {"save_checkpoint": "save_checkpoint"},
+}
+
+
+def _validate_mask(name, values, field):
+    if not isinstance(values, list) or len(values) != 4:
+        raise ValueError(f"{field} '{name}' must contain exactly 4 entries")
+    if any(type(value) is not int or value not in (0, 1) for value in values):
+        raise ValueError(f"{field} '{name}' values must be integers equal to 0 or 1")
+    if not any(values):
+        raise ValueError(f"{field} '{name}' must keep at least one modality")
+
+
+def validate_experiment_config(config):
+    """Validate B0/B1-specific settings once, before any training starts."""
+    if not isinstance(config, dict):
+        raise ValueError("YAML configuration must be a mapping")
+
+    missing = config.get("missing_modality", {})
+    if not isinstance(missing, dict):
+        raise ValueError("missing_modality must be a mapping")
+    enabled = missing.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("missing_modality.enabled must be true or false")
+
+    if enabled:
+        if config.get("model", {}).get("in_channels", 4) != 4:
+            raise ValueError("B1 requires model.in_channels = 4")
+        if missing.get("strategy") != "random_single_drop":
+            raise ValueError("missing_modality.strategy must be 'random_single_drop' for B1")
+        channel_order = missing.get("channel_order")
+        if channel_order != EXPECTED_CHANNEL_ORDER:
+            raise ValueError(
+                "missing_modality.channel_order must be exactly "
+                f"{EXPECTED_CHANNEL_ORDER} (the BraTS JSON image order)"
+            )
+        masks = missing.get("training_masks")
+        if not isinstance(masks, list) or not masks:
+            raise ValueError("missing_modality.training_masks must be a non-empty list")
+        names = []
+        probabilities = []
+        for index, mask in enumerate(masks):
+            if not isinstance(mask, dict):
+                raise ValueError(f"training mask at index {index} must be a mapping")
+            name = mask.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"training mask at index {index} needs a non-empty name")
+            if "probability" not in mask:
+                raise ValueError(f"training mask '{name}' is missing probability")
+            probability = mask["probability"]
+            if isinstance(probability, bool) or not isinstance(probability, (int, float)) or probability < 0:
+                raise ValueError(f"training mask '{name}' probability must be a non-negative number")
+            _validate_mask(name, mask.get("values"), "training mask")
+            names.append(name)
+            probabilities.append(float(probability))
+        if len(names) != len(set(names)):
+            raise ValueError("training mask names must be unique")
+        configured_masks = {mask["name"]: mask["values"] for mask in masks}
+        if configured_masks != EXPECTED_B1_MASKS:
+            raise ValueError(f"B1 training masks must be exactly {EXPECTED_B1_MASKS}")
+        if not math.isclose(sum(probabilities), 1.0, rel_tol=0.0, abs_tol=1e-6):
+            raise ValueError(
+                "training mask probabilities must sum to 1.0; "
+                f"got {sum(probabilities):.12g}"
+            )
+
+    validation = config.get("validation", {})
+    if not isinstance(validation, dict):
+        raise ValueError("validation must be a mapping")
+    training_validation_mask = validation.get("training_validation_mask", "all")
+    if not isinstance(training_validation_mask, str) or not training_validation_mask:
+        raise ValueError("validation.training_validation_mask must be a non-empty mask name")
+    evaluate_masks = validation.get("evaluate_modality_masks_after_training", False)
+    if not isinstance(evaluate_masks, bool):
+        raise ValueError("validation.evaluate_modality_masks_after_training must be true or false")
+    if enabled and not evaluate_masks:
+        raise ValueError("B1 requires validation.evaluate_modality_masks_after_training = true")
+    if evaluate_masks or "modality_masks" in validation:
+        masks = validation.get("modality_masks")
+        if not isinstance(masks, dict) or not masks:
+            raise ValueError("validation.modality_masks must be a non-empty mapping")
+        for name, values in masks.items():
+            _validate_mask(name, values, "validation mask")
+        if enabled and masks != EXPECTED_B1_MASKS:
+            raise ValueError(f"B1 validation masks must be exactly {EXPECTED_B1_MASKS}")
+        if training_validation_mask not in masks:
+            raise ValueError(
+                f"validation.training_validation_mask '{training_validation_mask}' is not a validation mask"
+            )
+
+        checkpoint = config.get("checkpoint", {})
+        selection = checkpoint.get("selection_condition", "all")
+        if selection not in masks:
+            raise ValueError(f"checkpoint.selection_condition '{selection}' is not a validation mask")
+        if masks[selection] != [1, 1, 1, 1]:
+            raise ValueError("checkpoint selection condition must use all four modalities")
+        if checkpoint.get("selection_metric", "mean_dice") != "mean_dice":
+            raise ValueError("checkpoint.selection_metric must be 'mean_dice'")
+        if training_validation_mask != selection:
+            raise ValueError("training validation mask and checkpoint selection condition must match")
+        if evaluate_masks and not checkpoint.get("save_checkpoint", False):
+            raise ValueError("post-training modality evaluation requires checkpoint.save_checkpoint = true")
+
+
+def load_experiment_config(path):
+    with open(path, encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+    validate_experiment_config(config)
+    return config
+
+
+def config_to_argparse_defaults(config):
+    """Map the small nested YAML schema onto the repository's existing argparse API."""
+    defaults = {}
+    allowed_sections = set(_SECTION_ARGUMENTS) | {"missing_modality"}
+    unknown_sections = set(config) - allowed_sections
+    if unknown_sections:
+        raise ValueError(f"Unknown YAML section(s): {', '.join(sorted(unknown_sections))}")
+
+    for section, mapping in _SECTION_ARGUMENTS.items():
+        values = config.get(section, {})
+        if not isinstance(values, dict):
+            raise ValueError(f"{section} must be a mapping")
+        special = set()
+        if section == "validation":
+            special = {
+                "training_validation_mask",
+                "evaluate_modality_masks_after_training",
+                "modality_masks",
+            }
+        elif section == "checkpoint":
+            special = {"selection_condition", "selection_metric"}
+        unknown = set(values) - set(mapping) - special
+        if unknown:
+            raise ValueError(f"Unknown key(s) in {section}: {', '.join(sorted(unknown))}")
+        for yaml_key, argument_name in mapping.items():
+            if yaml_key in values:
+                defaults[argument_name] = values[yaml_key]
+
+    defaults["missing_modality"] = config.get("missing_modality", {"enabled": False})
+    validation = config.get("validation", {})
+    defaults["training_validation_mask"] = validation.get("training_validation_mask", "all")
+    defaults["evaluate_modality_masks_after_training"] = validation.get(
+        "evaluate_modality_masks_after_training", False
+    )
+    defaults["validation_modality_masks"] = validation.get("modality_masks", {})
+    checkpoint = config.get("checkpoint", {})
+    defaults["selection_condition"] = checkpoint.get("selection_condition", "all")
+    defaults["selection_metric"] = checkpoint.get("selection_metric", "mean_dice")
+    return defaults
+
+
+def save_resolved_config(args):
+    """Save all effective argparse and B1 settings next to logs/checkpoints."""
+    os.makedirs(args.logdir, exist_ok=True)
+    excluded = {"gpu", "ngpus_per_node"}
+    resolved = {key: value for key, value in sorted(vars(args).items()) if key not in excluded}
+    with open(os.path.join(args.logdir, "config.yaml"), "w", encoding="utf-8") as stream:
+        yaml.safe_dump(resolved, stream, sort_keys=False)
+
+
+def log_experiment_config(args):
+    missing = getattr(args, "missing_modality", {"enabled": False})
+    enabled = missing.get("enabled", False)
+    print("Experiment:", getattr(args, "experiment_name", "baseline"))
+    print("Fold:", args.fold)
+    print("Channel order: 0=t1n, 1=t1c, 2=t2w, 3=t2f")
+    print("Missing modality training:", "enabled" if enabled else "disabled")
+    if enabled:
+        print("Strategy:", missing["strategy"])
+        print("Training masks:")
+        for mask in missing["training_masks"]:
+            print("  {:8s} {} p={:.3f}".format(mask["name"], mask["values"], mask["probability"]))

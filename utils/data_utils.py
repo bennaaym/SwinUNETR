@@ -139,6 +139,27 @@ def get_loader(args):
     data_dir = args.data_dir
     datalist_json = args.json_list
     train_files, validation_files = datafold_read(datalist=datalist_json, basedir=data_dir, fold=args.fold)
+    train_folds = sorted({item["fold"] for item in train_files if "fold" in item})
+    validation_folds = sorted({item["fold"] for item in validation_files if "fold" in item})
+    if validation_folds != [args.fold]:
+        raise ValueError(
+            f"Expected validation fold [{args.fold}], but loader contains folds {validation_folds}"
+        )
+    train_patients = {item["patient"] for item in train_files if "patient" in item}
+    validation_patients = {item["patient"] for item in validation_files if "patient" in item}
+    if getattr(args, "missing_modality", {}).get("enabled", False) and not all(
+        "patient" in item for item in train_files + validation_files
+    ):
+        raise ValueError("B1 patient-overlap verification requires a patient field for every sample")
+    patient_overlap = train_patients & validation_patients
+    if patient_overlap:
+        examples = sorted(patient_overlap)[:5]
+        raise ValueError(f"Patient overlap between training and validation: {examples}")
+    if getattr(args, "rank", 0) == 0:
+        print("Training folds:", train_folds)
+        print("Validation fold:", args.fold)
+        if train_patients or validation_patients:
+            print("Patient overlap: none")
     label_transform = _brats_label_transform(getattr(args, "dataset", "brats2021"))
     train_transform = transforms.Compose(
         [

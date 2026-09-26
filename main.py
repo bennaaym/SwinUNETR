@@ -11,6 +11,7 @@
 
 import argparse
 import os
+import random
 from functools import partial
 
 import numpy as np
@@ -22,6 +23,12 @@ import torch.utils.data.distributed
 from optimizers.lr_scheduler import LinearWarmupCosineAnnealingLR
 from trainer import run_training
 from utils.data_utils import get_loader
+from utils.config import (
+    config_to_argparse_defaults,
+    load_experiment_config,
+    log_experiment_config,
+    save_resolved_config,
+)
 
 from monai.inferers import sliding_window_inference
 from monai.losses import DiceLoss
@@ -31,6 +38,8 @@ from monai.transforms import Activations, AsDiscrete, Compose
 from monai.utils.enums import MetricReduction
 
 parser = argparse.ArgumentParser(description="Swin UNETR segmentation pipeline for BRATS Challenge")
+parser.add_argument("--config", default=None, type=str, help="YAML experiment configuration")
+parser.add_argument("--seed", default=None, type=int, help="random seed (normally supplied by YAML)")
 parser.add_argument("--checkpoint", default=None, help="start training from saved checkpoint")
 parser.add_argument("--logdir", default="test", type=str, help="directory to save the tensorboard logs")
 parser.add_argument("--fold", default=0, type=int, help="data fold")
@@ -114,6 +123,10 @@ parser.add_argument(
 
 
 def main():
+    config_args, _ = parser.parse_known_args()
+    if config_args.config is not None:
+        config = load_experiment_config(config_args.config)
+        parser.set_defaults(**config_to_argparse_defaults(config))
     args = parser.parse_args()
     args.amp = not args.noamp
     args.logdir = "./runs/" + args.logdir
@@ -136,7 +149,14 @@ def main_worker(gpu, args):
         dist.init_process_group(
             backend=args.dist_backend, init_method=args.dist_url, world_size=args.world_size, rank=args.rank
         )
+    if args.seed is not None:
+        process_seed = args.seed + (args.rank if args.distributed else 0)
+        random.seed(process_seed)
+        np.random.seed(process_seed)
+        torch.manual_seed(process_seed)
     torch.cuda.set_device(args.gpu)
+    if args.seed is not None:
+        torch.cuda.manual_seed_all(process_seed)
     torch.backends.cudnn.benchmark = True
     args.test_mode = False
     if args.drop_channel >= 0 and args.drop_channel >= args.in_channels:
@@ -144,6 +164,9 @@ def main_worker(gpu, args):
     loader = get_loader(args)
     print(args.rank, " gpu", args.gpu)
     if args.rank == 0:
+        log_experiment_config(args)
+        if args.config is not None:
+            save_resolved_config(args)
         print("Batch size is:", args.batch_size, "epochs", args.max_epochs)
     inf_size = [args.roi_x, args.roi_y, args.roi_z]
     pretrained_dir = args.pretrained_dir
@@ -173,7 +196,7 @@ def main_worker(gpu, args):
     else:
         dice_loss = DiceLoss(to_onehot_y=False, sigmoid=True)
     post_sigmoid = Activations(sigmoid=True)
-    post_pred = AsDiscrete(argmax=False, logit_thresh=0.5)
+    post_pred = AsDiscrete(argmax=False, threshold=0.5)
     dice_acc = DiceMetric(include_background=True, reduction=MetricReduction.MEAN_BATCH, get_not_nans=True)
     model_inferer = partial(
         sliding_window_inference,
