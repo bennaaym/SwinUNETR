@@ -19,7 +19,8 @@ import torch
 import torch.nn.parallel
 import torch.utils.data.distributed
 from tensorboardX import SummaryWriter
-from torch.cuda.amp import GradScaler, autocast
+from torch.cuda.amp import autocast
+from utils.checkpoint import save_training_checkpoint
 from utils.modality import apply_fixed_modality_mask, apply_random_modality_mask
 from utils.utils import AverageMeter, distributed_all_gather
 
@@ -249,7 +250,10 @@ def run_training(
     args,
     model_inferer=None,
     scheduler=None,
+    scaler=None,
     start_epoch=0,
+    initial_best_metric=None,
+    initial_best_epoch=None,
     post_sigmoid=None,
     post_pred=None,
     semantic_classes=None,
@@ -287,10 +291,11 @@ def run_training(
         writer = SummaryWriter(log_dir=args.logdir)
         if args.rank == 0:
             print("Writing Tensorboard logs to ", args.logdir)
-    scaler = None
-    if args.amp:
-        scaler = GradScaler()
-    val_acc_max = -float("inf") if getattr(args, "evaluate_modality_masks_after_training", False) else 0.0
+    if initial_best_metric is None:
+        val_acc_max = -float("inf") if getattr(args, "evaluate_modality_masks_after_training", False) else 0.0
+    else:
+        val_acc_max = float(initial_best_metric)
+    best_epoch = -1 if initial_best_epoch is None else int(initial_best_epoch)
     last_val_acc = np.zeros(3)
     if args.rank == 0 and getattr(args, "drop_channel", -1) >= 0:
         print(
@@ -375,6 +380,7 @@ def run_training(
                 if val_avg_acc > val_acc_max:
                     print("new best ({:.6f} --> {:.6f}). ".format(val_acc_max, val_avg_acc))
                     val_acc_max = val_avg_acc
+                    best_epoch = epoch
                     b_new_best = True
                     if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
                         save_checkpoint(
@@ -388,6 +394,17 @@ def run_training(
 
         if scheduler is not None:
             scheduler.step()
+        if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
+            save_training_checkpoint(
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                epoch=epoch,
+                best_metric=val_acc_max,
+                best_epoch=best_epoch,
+                args=args,
+            )
 
     if getattr(args, "evaluate_modality_masks_after_training", False):
         if args.distributed:

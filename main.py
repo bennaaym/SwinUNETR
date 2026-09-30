@@ -21,7 +21,9 @@ import torch.multiprocessing as mp
 import torch.nn.parallel
 import torch.utils.data.distributed
 from optimizers.lr_scheduler import LinearWarmupCosineAnnealingLR
+from torch.cuda.amp import GradScaler
 from trainer import run_training
+from utils.checkpoint import load_training_checkpoint
 from utils.data_utils import get_loader
 from utils.config import (
     config_to_argparse_defaults,
@@ -40,7 +42,17 @@ from monai.utils.enums import MetricReduction
 parser = argparse.ArgumentParser(description="Swin UNETR segmentation pipeline for BRATS Challenge")
 parser.add_argument("--config", default=None, type=str, help="YAML experiment configuration")
 parser.add_argument("--seed", default=None, type=int, help="random seed (normally supplied by YAML)")
-parser.add_argument("--checkpoint", default=None, help="start training from saved checkpoint")
+parser.add_argument(
+    "--checkpoint",
+    default=None,
+    help="load a legacy/model-only checkpoint (does not restore optimizer or scheduler state)",
+)
+parser.add_argument(
+    "--resume",
+    default=None,
+    type=str,
+    help="resume all training state from a checkpoint_latest.pt file",
+)
 parser.add_argument("--logdir", default="test", type=str, help="directory to save the tensorboard logs")
 parser.add_argument("--fold", default=0, type=int, help="data fold")
 parser.add_argument("--pretrained_model_name", default="model.pt", type=str, help="pretrained model name")
@@ -130,6 +142,10 @@ def main():
     args = parser.parse_args()
     args.amp = not args.noamp
     args.logdir = "./runs/" + args.logdir
+    if args.resume is not None and (args.checkpoint is not None or args.resume_ckpt):
+        parser.error("--resume cannot be combined with --checkpoint or --resume_ckpt")
+    if args.resume is not None and args.eval_only:
+        parser.error("--resume is for continuing training; use --checkpoint for --eval_only")
     if args.distributed:
         args.ngpus_per_node = torch.cuda.device_count()
         print("Found total gpus", args.ngpus_per_node)
@@ -208,8 +224,9 @@ def main_worker(gpu, args):
     pytorch_total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print("Total parameters count", pytorch_total_params)
 
-    best_acc = 0
     start_epoch = 0
+    resumed_best_acc = None
+    resumed_best_epoch = None
 
     if args.checkpoint is not None:
         checkpoint = torch.load(args.checkpoint, map_location="cpu")
@@ -221,8 +238,7 @@ def main_worker(gpu, args):
         model.load_state_dict(new_state_dict, strict=False)
         if "epoch" in checkpoint:
             start_epoch = checkpoint["epoch"]
-        if "best_acc" in checkpoint:
-            best_acc = checkpoint["best_acc"]
+        best_acc = checkpoint.get("best_acc", 0)
         print("=> loaded checkpoint '{}' (epoch {}) (bestacc {})".format(args.checkpoint, start_epoch, best_acc))
 
     model.cuda(args.gpu)
@@ -255,6 +271,13 @@ def main_worker(gpu, args):
     else:
         scheduler = None
 
+    scaler = GradScaler() if args.amp else None
+    if args.resume is not None:
+        resume_state = load_training_checkpoint(args.resume, model, optimizer, scheduler, scaler, args)
+        start_epoch = resume_state["start_epoch"]
+        resumed_best_acc = resume_state["best_metric"]
+        resumed_best_epoch = resume_state["best_epoch"]
+
     semantic_classes = ["Dice_Val_TC", "Dice_Val_WT", "Dice_Val_ET"]
 
     accuracy = run_training(
@@ -267,7 +290,10 @@ def main_worker(gpu, args):
         args=args,
         model_inferer=model_inferer,
         scheduler=scheduler,
+        scaler=scaler,
         start_epoch=start_epoch,
+        initial_best_metric=resumed_best_acc,
+        initial_best_epoch=resumed_best_epoch,
         post_sigmoid=post_sigmoid,
         post_pred=post_pred,
         semantic_classes=semantic_classes,
