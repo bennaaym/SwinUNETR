@@ -20,7 +20,8 @@ import torch.nn.parallel
 import torch.utils.data.distributed
 from tensorboardX import SummaryWriter
 from torch.cuda.amp import autocast
-from utils.checkpoint import save_training_checkpoint
+from models import supports_modality_mask
+from utils.checkpoint import load_checkpoint_file, save_training_checkpoint
 from utils.modality import apply_fixed_modality_mask, apply_random_modality_mask
 from utils.utils import AverageMeter, distributed_all_gather
 
@@ -47,15 +48,18 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args):
         else:
             data, target = batch_data["image"], batch_data["label"]
         data, target = data.cuda(args.rank), target.cuda(args.rank)
-        data, batch_mask_counts = apply_random_modality_mask(
-            data, getattr(args, "missing_modality", {"enabled": False})
+        data, batch_mask_counts, sample_masks = apply_random_modality_mask(
+            data, getattr(args, "missing_modality", {"enabled": False}), return_mask=True
         )
         for name, count in batch_mask_counts.items():
             mask_counts[name] += count
         for param in model.parameters():
             param.grad = None
         with autocast(enabled=args.amp):
-            logits = model(data)
+            if supports_modality_mask(model):
+                logits = model(data, modality_mask=sample_masks)
+            else:
+                logits = model(data)
             loss = loss_func(logits, target)
         if args.amp:
             scaler.scale(loss).backward()
@@ -117,7 +121,11 @@ def val_epoch(
             if modality_mask is not None:
                 data = apply_fixed_modality_mask(data, modality_mask)
             with autocast(enabled=args.amp):
-                logits = model_inferer(data)
+                if supports_modality_mask(model) and modality_mask is not None:
+                    mask = data.new_tensor(modality_mask).view(1, -1)
+                    logits = model_inferer(data, modality_mask=mask)
+                else:
+                    logits = model_inferer(data)
             val_labels_list = decollate_batch(target)
             val_outputs_list = decollate_batch(logits)
             val_output_convert = [post_pred(post_sigmoid(val_pred_tensor)) for val_pred_tensor in val_outputs_list]
@@ -415,7 +423,7 @@ def run_training(
                 "Post-training modality evaluation requires the best checkpoint at "
                 f"'{best_checkpoint_path}'"
             )
-        checkpoint = torch.load(best_checkpoint_path, map_location="cpu")
+        checkpoint = load_checkpoint_file(best_checkpoint_path)
         checkpoint_model = model.module if args.distributed else model
         checkpoint_model.load_state_dict(checkpoint["state_dict"])
         best_epoch = int(checkpoint.get("epoch", args.max_epochs - 1))

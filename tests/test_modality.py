@@ -29,6 +29,12 @@ class ModalityMaskTests(unittest.TestCase):
         self.assertIs(result, images)
         self.assertFalse(counts)
 
+    def test_random_mask_can_return_the_exact_per_sample_mask_for_b2(self):
+        images = torch.ones(8, 4, 1, 1, 1)
+        masked, _, sample_masks = apply_random_modality_mask(images, self.config, return_mask=True)
+        self.assertEqual(sample_masks.shape, torch.Size([8, 4]))
+        self.assertTrue(torch.equal(masked.view(8, 4), sample_masks))
+
     def test_random_mask_probabilities_and_per_sample_masks(self):
         torch.manual_seed(12345)
         images = torch.ones(20000, 4, 1, 1, 1)

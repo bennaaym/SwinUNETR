@@ -23,7 +23,8 @@ import torch.utils.data.distributed
 from optimizers.lr_scheduler import LinearWarmupCosineAnnealingLR
 from torch.cuda.amp import GradScaler
 from trainer import run_training
-from utils.checkpoint import load_training_checkpoint
+from models import SWINUNETR, SWINUNETR_B2, build_model
+from utils.checkpoint import load_checkpoint_file, load_training_checkpoint
 from utils.data_utils import get_loader
 from utils.config import (
     config_to_argparse_defaults,
@@ -35,7 +36,6 @@ from utils.config import (
 from monai.inferers import sliding_window_inference
 from monai.losses import DiceLoss
 from monai.metrics import DiceMetric
-from monai.networks.nets import SwinUNETR
 from monai.transforms import Activations, AsDiscrete, Compose
 from monai.utils.enums import MetricReduction
 
@@ -76,6 +76,12 @@ parser.add_argument("--dist-backend", default="nccl", type=str, help="distribute
 parser.add_argument("--norm_name", default="instance", type=str, help="normalization name")
 parser.add_argument("--workers", default=8, type=int, help="number of workers")
 parser.add_argument("--feature_size", default=48, type=int, help="feature size")
+parser.add_argument(
+    "--architecture",
+    default=SWINUNETR,
+    choices=[SWINUNETR, SWINUNETR_B2],
+    help="model architecture",
+)
 parser.add_argument("--in_channels", default=4, type=int, help="number of input channels")
 parser.add_argument("--out_channels", default=3, type=int, help="number of output channels")
 parser.add_argument("--cache_dataset", action="store_true", help="use monai Dataset class")
@@ -189,19 +195,13 @@ def main_worker(gpu, args):
     model_name = args.pretrained_model_name
     pretrained_pth = os.path.join(pretrained_dir, model_name)
 
-    model = SwinUNETR(
-        img_size=(args.roi_x, args.roi_y, args.roi_z),
-        in_channels=args.in_channels,
-        out_channels=args.out_channels,
-        feature_size=args.feature_size,
-        use_checkpoint=args.use_checkpoint,
-    )
+    model = build_model(args)
 
     if args.eval_only and not args.resume_ckpt and args.checkpoint is None:
         raise ValueError("--eval_only requires weights: set --resume_ckpt (and --pretrained_dir/--pretrained_model_name) or --checkpoint")
 
     if args.resume_ckpt:
-        model_dict = torch.load(pretrained_pth)["state_dict"]
+        model_dict = load_checkpoint_file(pretrained_pth)["state_dict"]
         model.load_state_dict(model_dict)
         print("Using pretrained weights")
 
@@ -229,7 +229,7 @@ def main_worker(gpu, args):
     resumed_best_epoch = None
 
     if args.checkpoint is not None:
-        checkpoint = torch.load(args.checkpoint, map_location="cpu")
+        checkpoint = load_checkpoint_file(args.checkpoint)
         from collections import OrderedDict
 
         new_state_dict = OrderedDict()

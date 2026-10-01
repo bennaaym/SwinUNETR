@@ -67,7 +67,8 @@ def save_training_checkpoint(model, optimizer, scheduler, scaler, epoch, best_me
     print("  completed epoch:", epoch)
 
 
-def _torch_load(path):
+def load_checkpoint_file(path):
+    """Load a trusted local checkpoint across PyTorch weights_only defaults."""
     # Resume files contain Python and NumPy RNG objects and are trusted local files.
     try:
         return torch.load(path, map_location="cpu", weights_only=False)
@@ -111,7 +112,7 @@ def _restore_rng_state(checkpoint):
 
 def load_training_checkpoint(path, model, optimizer, scheduler, scaler, args):
     """Restore a complete training state and return loop/best-metric metadata."""
-    checkpoint = _torch_load(path)
+    checkpoint = load_checkpoint_file(path)
     required = {
         "epoch",
         "model_state_dict",

@@ -34,6 +34,7 @@ _SECTION_ARGUMENTS = {
         "squared_dice": "squared_dice",
     },
     "model": {
+        "architecture": "architecture",
         "feature_size": "feature_size",
         "in_channels": "in_channels",
         "out_channels": "out_channels",
@@ -73,6 +74,17 @@ def validate_experiment_config(config):
     enabled = missing.get("enabled", False)
     if not isinstance(enabled, bool):
         raise ValueError("missing_modality.enabled must be true or false")
+
+    architecture = config.get("model", {}).get("architecture", "swinunetr")
+    if architecture not in ("swinunetr", "swinunetr_b2"):
+        raise ValueError(f"Unsupported model.architecture '{architecture}'")
+    if architecture == "swinunetr_b2":
+        in_channels = config.get("model", {}).get("in_channels", 4)
+        feature_size = config.get("model", {}).get("feature_size", 48)
+        if in_channels != 4:
+            raise ValueError("swinunetr_b2 requires model.in_channels = 4")
+        if feature_size % in_channels != 0:
+            raise ValueError("swinunetr_b2 feature_size must be divisible by the number of modalities")
 
     if enabled:
         if config.get("model", {}).get("in_channels", 4) != 4:
