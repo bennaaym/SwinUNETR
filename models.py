@@ -9,6 +9,7 @@ from monai.networks.nets import SwinUNETR
 
 SWINUNETR = "swinunetr"
 SWINUNETR_B2 = "swinunetr_b2"
+SWINUNETR_B3 = "swinunetr_b3"
 
 
 class ModalitySpecificPatchEmbed(nn.Module):
@@ -105,22 +106,140 @@ class ModalitySpecificSwinUNETR(SwinUNETR):
             patch_embed.set_modality_mask(None)
 
 
+class ExpertFusionBlock(nn.Module):
+    """Shape-preserving residual 3D expert at the patch-embedding level."""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv3d(channels, channels, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.InstanceNorm3d(channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(channels, channels, kernel_size=3, stride=1, padding=1, bias=False),
+        )
+
+    def forward(self, x):
+        return x + self.block(x)
+
+
+class ExpertFusionPatchEmbed(ModalitySpecificPatchEmbed):
+    """B2 modality embeddings followed by uniform or mask-conditioned experts."""
+
+    SUPPORTED_FUSION_MODES = ("uniform", "learned")
+
+    def __init__(
+        self,
+        patch_size,
+        feature_size,
+        num_modalities=4,
+        spatial_dims=3,
+        norm_layer=None,
+        num_experts=4,
+        fusion_mode="learned",
+        gate_hidden_dim=16,
+    ):
+        super().__init__(
+            patch_size=patch_size,
+            feature_size=feature_size,
+            num_modalities=num_modalities,
+            spatial_dims=spatial_dims,
+            norm_layer=norm_layer,
+        )
+        if spatial_dims != 3:
+            raise ValueError("swinunetr_b3 expert fusion requires spatial_dims=3")
+        if isinstance(num_experts, bool) or not isinstance(num_experts, int) or num_experts < 1:
+            raise ValueError("b3.num_experts must be a positive integer")
+        if fusion_mode not in self.SUPPORTED_FUSION_MODES:
+            raise ValueError(
+                f"Unsupported b3.fusion_mode '{fusion_mode}'; expected one of {self.SUPPORTED_FUSION_MODES}"
+            )
+        if isinstance(gate_hidden_dim, bool) or not isinstance(gate_hidden_dim, int) or gate_hidden_dim < 1:
+            raise ValueError("b3.gate_hidden_dim must be a positive integer")
+
+        self.num_experts = num_experts
+        self.fusion_mode = fusion_mode
+        self.experts = nn.ModuleList([ExpertFusionBlock(feature_size) for _ in range(num_experts)])
+        self.gate = None
+        if fusion_mode == "learned":
+            self.gate = nn.Sequential(
+                nn.Linear(num_modalities, gate_hidden_dim),
+                nn.GELU(),
+                nn.Linear(gate_hidden_dim, num_experts),
+            )
+
+    def fusion_weights(self, x):
+        """Return per-sample expert weights with shape [B, K]."""
+        if self.fusion_mode == "uniform":
+            return x.new_full((x.shape[0], self.num_experts), 1.0 / self.num_experts)
+        mask = self._broadcast_mask(x).reshape(x.shape[0], self.num_modalities)
+        return torch.softmax(self.gate(mask), dim=-1)
+
+    def forward(self, x):
+        fused_modalities = super().forward(x)
+        expert_outputs = torch.stack([expert(fused_modalities) for expert in self.experts], dim=1)
+        weights = self.fusion_weights(x)
+        broadcast_shape = (x.shape[0], self.num_experts) + (1,) * (expert_outputs.ndim - 2)
+        return torch.sum(expert_outputs * weights.view(broadcast_shape), dim=1)
+
+
+class AdaptiveExpertSwinUNETR(SwinUNETR):
+    """B3 SwinUNETR: exact B2 embeddings plus configurable expert fusion."""
+
+    supports_modality_mask = True
+
+    def __init__(self, *args, b3=None, **kwargs):
+        in_channels = kwargs.get("in_channels")
+        feature_size = kwargs.get("feature_size", 24)
+        spatial_dims = kwargs.get("spatial_dims", 3)
+        if in_channels != 4:
+            raise ValueError("swinunetr_b3 requires in_channels=4")
+        if feature_size % in_channels != 0:
+            raise ValueError(f"feature_size ({feature_size}) must be divisible by in_channels ({in_channels})")
+        if not isinstance(b3, dict):
+            raise ValueError("swinunetr_b3 requires a b3 configuration mapping")
+        super().__init__(*args, **kwargs)
+        original = self.swinViT.patch_embed
+        norm_layer = type(original.norm) if original.norm is not None else None
+        self.swinViT.patch_embed = ExpertFusionPatchEmbed(
+            patch_size=original.patch_size,
+            feature_size=feature_size,
+            num_modalities=in_channels,
+            spatial_dims=spatial_dims,
+            norm_layer=norm_layer,
+            num_experts=b3.get("num_experts", 4),
+            fusion_mode=b3.get("fusion_mode", "learned"),
+            gate_hidden_dim=b3.get("gate_hidden_dim", 16),
+        )
+
+    def forward(self, x_in, modality_mask=None):
+        patch_embed = self.swinViT.patch_embed
+        patch_embed.set_modality_mask(modality_mask)
+        try:
+            return super().forward(x_in)
+        finally:
+            patch_embed.set_modality_mask(None)
+
+
 def build_model(args):
     """Build the configured architecture without changing the stock default."""
     architecture = getattr(args, "architecture", SWINUNETR)
     model_class = {
         SWINUNETR: SwinUNETR,
         SWINUNETR_B2: ModalitySpecificSwinUNETR,
+        SWINUNETR_B3: AdaptiveExpertSwinUNETR,
     }.get(architecture)
     if model_class is None:
         raise ValueError(f"Unsupported model architecture: {architecture}")
-    return model_class(
+    model_kwargs = dict(
         img_size=(args.roi_x, args.roi_y, args.roi_z),
         in_channels=args.in_channels,
         out_channels=args.out_channels,
         feature_size=args.feature_size,
         use_checkpoint=args.use_checkpoint,
     )
+    if architecture == SWINUNETR_B3:
+        model_kwargs["b3"] = getattr(args, "b3", None)
+    return model_class(**model_kwargs)
 
 
 def supports_modality_mask(model):

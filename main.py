@@ -23,7 +23,7 @@ import torch.utils.data.distributed
 from optimizers.lr_scheduler import LinearWarmupCosineAnnealingLR
 from torch.cuda.amp import GradScaler
 from trainer import run_training
-from models import SWINUNETR, SWINUNETR_B2, build_model
+from models import SWINUNETR, SWINUNETR_B2, SWINUNETR_B3, build_model
 from utils.checkpoint import load_checkpoint_file, load_training_checkpoint
 from utils.data_utils import get_loader
 from utils.config import (
@@ -79,7 +79,7 @@ parser.add_argument("--feature_size", default=48, type=int, help="feature size")
 parser.add_argument(
     "--architecture",
     default=SWINUNETR,
-    choices=[SWINUNETR, SWINUNETR_B2],
+    choices=[SWINUNETR, SWINUNETR_B2, SWINUNETR_B3],
     help="model architecture",
 )
 parser.add_argument("--in_channels", default=4, type=int, help="number of input channels")

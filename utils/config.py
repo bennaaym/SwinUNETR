@@ -76,15 +76,31 @@ def validate_experiment_config(config):
         raise ValueError("missing_modality.enabled must be true or false")
 
     architecture = config.get("model", {}).get("architecture", "swinunetr")
-    if architecture not in ("swinunetr", "swinunetr_b2"):
+    if architecture not in ("swinunetr", "swinunetr_b2", "swinunetr_b3"):
         raise ValueError(f"Unsupported model.architecture '{architecture}'")
-    if architecture == "swinunetr_b2":
+    if architecture in ("swinunetr_b2", "swinunetr_b3"):
         in_channels = config.get("model", {}).get("in_channels", 4)
         feature_size = config.get("model", {}).get("feature_size", 48)
         if in_channels != 4:
-            raise ValueError("swinunetr_b2 requires model.in_channels = 4")
+            raise ValueError(f"{architecture} requires model.in_channels = 4")
         if feature_size % in_channels != 0:
-            raise ValueError("swinunetr_b2 feature_size must be divisible by the number of modalities")
+            raise ValueError(f"{architecture} feature_size must be divisible by the number of modalities")
+    if architecture == "swinunetr_b3":
+        b3 = config.get("model", {}).get("b3")
+        if not isinstance(b3, dict):
+            raise ValueError("swinunetr_b3 requires model.b3 to be a mapping")
+        unknown = set(b3) - {"num_experts", "fusion_mode", "gate_hidden_dim"}
+        if unknown:
+            raise ValueError(f"Unknown key(s) in model.b3: {', '.join(sorted(unknown))}")
+        num_experts = b3.get("num_experts", 4)
+        if isinstance(num_experts, bool) or not isinstance(num_experts, int) or num_experts < 1:
+            raise ValueError("model.b3.num_experts must be a positive integer")
+        fusion_mode = b3.get("fusion_mode", "learned")
+        if fusion_mode not in ("uniform", "learned"):
+            raise ValueError("model.b3.fusion_mode must be 'uniform' or 'learned'")
+        gate_hidden_dim = b3.get("gate_hidden_dim", 16)
+        if isinstance(gate_hidden_dim, bool) or not isinstance(gate_hidden_dim, int) or gate_hidden_dim < 1:
+            raise ValueError("model.b3.gate_hidden_dim must be a positive integer")
 
     if enabled:
         if config.get("model", {}).get("in_channels", 4) != 4:
@@ -193,6 +209,8 @@ def config_to_argparse_defaults(config):
             }
         elif section == "checkpoint":
             special = {"selection_condition", "selection_metric"}
+        if section == "model":
+            special = {"b3"}
         unknown = set(values) - set(mapping) - special
         if unknown:
             raise ValueError(f"Unknown key(s) in {section}: {', '.join(sorted(unknown))}")
@@ -201,6 +219,7 @@ def config_to_argparse_defaults(config):
                 defaults[argument_name] = values[yaml_key]
 
     defaults["missing_modality"] = config.get("missing_modality", {"enabled": False})
+    defaults["b3"] = config.get("model", {}).get("b3")
     validation = config.get("validation", {})
     defaults["training_validation_mask"] = validation.get("training_validation_mask", "all")
     defaults["evaluate_modality_masks_after_training"] = validation.get(
