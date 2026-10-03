@@ -39,7 +39,13 @@ validation:
   sw_batch_size: 4
   infer_overlap: 0.5
   training_validation_mask: all
-  evaluate_modality_masks_after_training: false
+  evaluate_modality_masks_after_training: true
+  modality_masks:
+    all: [1, 1, 1, 1]
+    no_t1n: [0, 1, 1, 1]
+    no_t1c: [1, 0, 1, 1]
+    no_t2w: [1, 1, 0, 1]
+    no_t2f: [1, 1, 1, 0]
 
 checkpoint:
   save_checkpoint: true
