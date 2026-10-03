@@ -1,0 +1,53 @@
+experiment:
+  name: b0_full_modalities_patch128
+  fold: 2
+  seed: 12345
+
+data:
+  dataset: brats2024
+  data_dir: /net/cremi/abennabi/espaces/travail/trdp/SwinUNETR/data/brats2024
+  json_list: ./jsons/brats2024_folds.json
+
+output:
+  logdir: b0_full_modalities_patch128/fold_2
+
+training:
+  max_epochs: 300
+  batch_size: 1
+  workers: 8
+  optim_lr: 0.0001
+  optim_name: adamw
+  reg_weight: 0.00001
+  lrschedule: warmup_cosine
+  warmup_epochs: 50
+  squared_dice: true
+
+model:
+  feature_size: 48
+  in_channels: 4
+  out_channels: 3
+  roi_x: 128
+  roi_y: 128
+  roi_z: 128
+  use_checkpoint: true
+
+missing_modality:
+  enabled: false
+
+validation:
+  val_every: 10
+  sw_batch_size: 4
+  infer_overlap: 0.5
+  training_validation_mask: all
+  evaluate_modality_masks_after_training: true
+  modality_masks:
+    all: [1, 1, 1, 1]
+    no_t1n: [0, 1, 1, 1]
+    no_t1c: [1, 0, 1, 1]
+    no_t2w: [1, 1, 0, 1]
+    no_t2f: [1, 1, 1, 0]
+
+checkpoint:
+  save_checkpoint: true
+  selection_condition: all
+  selection_metric: mean_dice
