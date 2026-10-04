@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import torch.nn.parallel
 import torch.utils.data.distributed
+import torch.nn.functional as F
 from tensorboardX import SummaryWriter
 from torch.cuda.amp import autocast
 from models import supports_modality_mask
@@ -25,7 +26,36 @@ from utils.checkpoint import load_checkpoint_file, save_training_checkpoint
 from utils.modality import apply_fixed_modality_mask, apply_random_modality_mask
 from utils.utils import AverageMeter, distributed_all_gather
 
-from monai.data import decollate_batch
+from monai.data import MetaTensor, decollate_batch
+
+
+_REGION_CHANNELS = {"tc": 0, "wt": 1, "et": 2}
+
+
+def output_kd_loss(student_logits, teacher_logits, region_weights):
+    """Soft output-level BCE, mapped onto this project's TC/WT/ET channel order."""
+    if student_logits.shape != teacher_logits.shape:
+        raise ValueError(
+            f"Student and teacher logits must have identical shapes, got "
+            f"{tuple(student_logits.shape)} and {tuple(teacher_logits.shape)}"
+        )
+    if student_logits.ndim < 2 or student_logits.shape[1] != 3:
+        raise ValueError(f"Expected three output channels, got {tuple(student_logits.shape)}")
+    teacher_probabilities = torch.sigmoid(teacher_logits).detach()
+    kd_voxel = F.binary_cross_entropy_with_logits(
+        student_logits, teacher_probabilities, reduction="none"
+    )
+    spatial_dims = tuple(range(2, kd_voxel.ndim))
+    kd_per_channel = kd_voxel.mean(dim=(0, *spatial_dims))
+    losses = {name: kd_per_channel[channel] for name, channel in _REGION_CHANNELS.items()}
+    total = sum(float(region_weights[name]) * losses[name] for name in ("et", "tc", "wt"))
+    return total, losses
+
+
+def _condition_names(sample_masks, missing_modality):
+    configured = missing_modality.get("training_masks", [])
+    lookup = {tuple(mask["values"]): mask["name"] for mask in configured}
+    return [lookup.get(tuple(int(value) for value in row.tolist()), "all") for row in sample_masks]
 
 
 def _legacy_validation_mask(args):
@@ -37,20 +67,44 @@ def _legacy_validation_mask(args):
     return mask
 
 
-def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args):
+def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teacher=None):
     model.train()
+    if teacher is not None:
+        teacher.eval()
     start_time = time.time()
     run_loss = AverageMeter()
+    run_seg_loss = AverageMeter()
+    run_kd_loss = AverageMeter()
+    run_weighted_kd_loss = AverageMeter()
+    run_kd_regions = {name: AverageMeter() for name in ("et", "tc", "wt")}
+    kd_batches = 0
+    teacher_calls = 0
+    kd_config = getattr(args, "knowledge_distillation", {"enabled": False})
+    kd_enabled = kd_config.get("enabled", False)
+    if kd_enabled and teacher is None:
+        raise ValueError("Knowledge distillation is enabled but no teacher was provided")
+    teacher_parameter_versions = (
+        [parameter._version for parameter in teacher.parameters()] if teacher is not None else []
+    )
     mask_counts = {mask["name"]: 0 for mask in getattr(args, "missing_modality", {}).get("training_masks", [])}
     for idx, batch_data in enumerate(loader):
         if isinstance(batch_data, list):
             data, target = batch_data
         else:
             data, target = batch_data["image"], batch_data["label"]
-        data, target = data.cuda(args.rank), target.cuda(args.rank)
+        x_full, target = data.cuda(args.rank), target.cuda(args.rank)
+        # DataLoader collation marks MONAI tensors as batched. B4a's batch
+        # selection then asks MetaTensor to decollate advanced-index metadata,
+        # which can fail. Transforms are complete here and KD does not consume
+        # spatial metadata, so unwrap only the KD path; legacy runs are untouched.
+        if kd_enabled and isinstance(x_full, MetaTensor):
+            x_full = x_full.as_tensor()
+        if kd_enabled and isinstance(target, MetaTensor):
+            target = target.as_tensor()
         data, batch_mask_counts, sample_masks = apply_random_modality_mask(
-            data, getattr(args, "missing_modality", {"enabled": False}), return_mask=True
+            x_full, getattr(args, "missing_modality", {"enabled": False}), return_mask=True
         )
+        condition_names = _condition_names(sample_masks, getattr(args, "missing_modality", {}))
         for name, count in batch_mask_counts.items():
             mask_counts[name] += count
         for param in model.parameters():
@@ -60,7 +114,29 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args):
                 logits = model(data, modality_mask=sample_masks)
             else:
                 logits = model(data)
-            loss = loss_func(logits, target)
+            segmentation_loss = loss_func(logits, target)
+            loss = segmentation_loss
+            kd_loss = logits.new_zeros(())
+            weighted_kd_loss = logits.new_zeros(())
+            kd_region_losses = {name: logits.new_zeros(()) for name in ("et", "tc", "wt")}
+            kd_active = sample_masks.eq(sample_masks.new_tensor([1, 0, 1, 1])).all(dim=1)
+            if kd_enabled and kd_active.any():
+                kd_indices = torch.nonzero(kd_active, as_tuple=False).flatten()
+                student_input = data.index_select(0, kd_indices)
+                teacher_input = x_full.index_select(0, kd_indices)
+                if torch.count_nonzero(student_input[:, 1]).item() != 0:
+                    raise RuntimeError("Missing-T1c student input is not exactly zero")
+                if teacher_input.shape != student_input.shape:
+                    raise RuntimeError("Teacher/student crops are not spatially aligned")
+                with torch.no_grad():
+                    teacher_logits = teacher(teacher_input)
+                teacher_calls += 1
+                kd_batches += 1
+                kd_loss, kd_region_losses = output_kd_loss(
+                    logits.index_select(0, kd_indices), teacher_logits, kd_config["region_weights"]
+                )
+                weighted_kd_loss = float(kd_config["lambda_kd"]) * kd_loss
+                loss = segmentation_loss + weighted_kd_loss
         if args.amp:
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -75,12 +151,46 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args):
             )
         else:
             run_loss.update(loss.item(), n=args.batch_size)
+        run_seg_loss.update(segmentation_loss.item(), n=data.shape[0])
+        if kd_enabled and kd_active.any():
+            active_samples = int(kd_active.sum().item())
+            run_kd_loss.update(kd_loss.item(), n=active_samples)
+            run_weighted_kd_loss.update(weighted_kd_loss.item(), n=active_samples)
+            for name, value in kd_region_losses.items():
+                run_kd_regions[name].update(value.item(), n=active_samples)
         if args.rank == 0:
-            print(
-                "Epoch {}/{} {}/{}".format(epoch, args.max_epochs, idx, len(loader)),
-                "loss: {:.4f}".format(run_loss.avg),
-                "time {:.2f}s".format(time.time() - start_time),
-            )
+            if getattr(args, "finetune", {}).get("enabled", False):
+                fields = [
+                    "Epoch {}/{} {}/{}".format(epoch, args.max_epochs, idx, len(loader)),
+                    "seg_loss: {:.4f}".format(segmentation_loss.item()),
+                    "condition: {}".format(",".join(condition_names)),
+                ]
+                if kd_enabled:
+                    fields.extend(
+                        [
+                            "kd_active: {}".format(bool(kd_active.any())),
+                            "kd_et: {:.4f}".format(kd_region_losses["et"].item()),
+                            "kd_tc: {:.4f}".format(kd_region_losses["tc"].item()),
+                            "kd_wt: {:.4f}".format(kd_region_losses["wt"].item()),
+                            "kd_loss: {:.4f}".format(kd_loss.item()),
+                            "weighted_kd_loss: {:.4f}".format(weighted_kd_loss.item()),
+                        ]
+                    )
+                fields.extend(
+                    [
+                        "total_loss: {:.4f}".format(loss.item()),
+                        "lr: {:.8g}".format(optimizer.param_groups[0]["lr"]),
+                        "time {:.2f}s".format(time.time() - start_time),
+                    ]
+                )
+                print(*fields)
+            else:
+                # Preserve the legacy B0/B1/B2/B3 console format.
+                print(
+                    "Epoch {}/{} {}/{}".format(epoch, args.max_epochs, idx, len(loader)),
+                    "loss: {:.4f}".format(run_loss.avg),
+                    "time {:.2f}s".format(time.time() - start_time),
+                )
         start_time = time.time()
     for param in model.parameters():
         param.grad = None
@@ -95,6 +205,25 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args):
             for name, count in zip(names, count_tensor.cpu().tolist()):
                 percentage = 100.0 * count / total if total else 0.0
                 print("  {:8s} count={:6d} ({:6.2f}%)".format(name, count, percentage))
+    if teacher is not None:
+        if any(parameter.requires_grad or parameter.grad is not None for parameter in teacher.parameters()):
+            raise RuntimeError("Frozen KD teacher acquired gradients")
+        if teacher_parameter_versions != [parameter._version for parameter in teacher.parameters()]:
+            raise RuntimeError("Frozen KD teacher parameters changed during training")
+        if teacher_calls != kd_batches:
+            raise RuntimeError("Teacher call accounting is inconsistent")
+    args._last_train_metrics = {
+        "segmentation_loss": float(run_seg_loss.avg),
+        "kd_loss": float(run_kd_loss.avg),
+        "weighted_kd_loss": float(run_weighted_kd_loss.avg),
+        "kd_et_loss": float(run_kd_regions["et"].avg),
+        "kd_tc_loss": float(run_kd_regions["tc"].avg),
+        "kd_wt_loss": float(run_kd_regions["wt"].avg),
+        "total_loss": float(run_loss.avg),
+        "kd_batches": int(kd_batches),
+        "teacher_calls": int(teacher_calls),
+        "mask_counts": dict(mask_counts),
+    }
     return run_loss.avg
 
 
@@ -265,6 +394,7 @@ def run_training(
     post_sigmoid=None,
     post_pred=None,
     semantic_classes=None,
+    teacher=None,
 ):
     if getattr(args, "eval_only", False):
         if args.rank == 0:
@@ -317,7 +447,14 @@ def run_training(
         print(args.rank, time.ctime(), "Epoch:", epoch)
         epoch_time = time.time()
         train_loss = train_epoch(
-            model, train_loader, optimizer, scaler=scaler, epoch=epoch, loss_func=loss_func, args=args
+            model,
+            train_loader,
+            optimizer,
+            scaler=scaler,
+            epoch=epoch,
+            loss_func=loss_func,
+            args=args,
+            teacher=teacher,
         )
         if args.rank == 0:
             print(
@@ -330,6 +467,22 @@ def run_training(
             )
         if args.rank == 0 and writer is not None:
             writer.add_scalar("train_loss", train_loss, epoch)
+            metrics = getattr(args, "_last_train_metrics", {})
+            writer.add_scalar("training/segmentation_loss", metrics.get("segmentation_loss", train_loss), epoch)
+            writer.add_scalar("training/total_loss", metrics.get("total_loss", train_loss), epoch)
+            writer.add_scalar("training/learning_rate", optimizer.param_groups[0]["lr"], epoch)
+            if getattr(args, "knowledge_distillation", {}).get("enabled", False):
+                writer.add_scalar("training/kd_total_loss", metrics.get("kd_loss", 0.0), epoch)
+                writer.add_scalar(
+                    "training/weighted_kd_loss", metrics.get("weighted_kd_loss", 0.0), epoch
+                )
+                for region in ("et", "tc", "wt"):
+                    writer.add_scalar(
+                        f"training/kd_{region}_loss", metrics.get(f"kd_{region}_loss", 0.0), epoch
+                    )
+                writer.add_scalar("training/kd_active_batches", metrics.get("kd_batches", 0), epoch)
+            for name, count in metrics.get("mask_counts", {}).items():
+                writer.add_scalar(f"training/modality_count/{name}", count, epoch)
         b_new_best = False
         if (epoch + 1) % args.val_every == 0:
             if args.distributed:

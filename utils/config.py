@@ -53,6 +53,16 @@ _SECTION_ARGUMENTS = {
     "checkpoint": {"save_checkpoint": "save_checkpoint"},
 }
 
+_FINETUNE_KEYS = {"enabled", "checkpoint"}
+_KD_KEYS = {"enabled", "teacher_checkpoint", "apply_only_when_missing", "lambda_kd", "region_weights"}
+_B1_WEIGHTED_PROBABILITIES = {
+    "all": 0.50,
+    "no_t1n": 0.08,
+    "no_t1c": 0.17,
+    "no_t2w": 0.08,
+    "no_t2f": 0.17,
+}
+
 
 def _validate_mask(name, values, field):
     if not isinstance(values, list) or len(values) != 4:
@@ -143,6 +153,54 @@ def validate_experiment_config(config):
                 f"got {sum(probabilities):.12g}"
             )
 
+    finetune = config.get("finetune", {})
+    if not isinstance(finetune, dict):
+        raise ValueError("finetune must be a mapping")
+    unknown = set(finetune) - _FINETUNE_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in finetune: {', '.join(sorted(unknown))}")
+    finetune_enabled = finetune.get("enabled", False)
+    if not isinstance(finetune_enabled, bool):
+        raise ValueError("finetune.enabled must be true or false")
+    if finetune_enabled and not finetune.get("checkpoint"):
+        raise ValueError("finetune.checkpoint is required when fine-tuning is enabled")
+
+    kd = config.get("knowledge_distillation", {})
+    if not isinstance(kd, dict):
+        raise ValueError("knowledge_distillation must be a mapping")
+    unknown = set(kd) - _KD_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in knowledge_distillation: {', '.join(sorted(unknown))}")
+    kd_enabled = kd.get("enabled", False)
+    if not isinstance(kd_enabled, bool):
+        raise ValueError("knowledge_distillation.enabled must be true or false")
+    if kd_enabled:
+        if not finetune_enabled:
+            raise ValueError("knowledge distillation requires finetune.enabled = true")
+        if architecture != "swinunetr":
+            raise ValueError("B4 output distillation requires model.architecture = 'swinunetr'")
+        if not kd.get("teacher_checkpoint"):
+            raise ValueError("knowledge_distillation.teacher_checkpoint is required")
+        if kd.get("apply_only_when_missing", "t1c") != "t1c":
+            raise ValueError("B4a knowledge distillation must apply only when t1c is missing")
+        lambda_kd = kd.get("lambda_kd", 0.5)
+        if isinstance(lambda_kd, bool) or not isinstance(lambda_kd, (int, float)) or lambda_kd < 0:
+            raise ValueError("knowledge_distillation.lambda_kd must be a non-negative number")
+        weights = kd.get("region_weights", {"et": 1.0, "tc": 1.0, "wt": 0.25})
+        if not isinstance(weights, dict) or set(weights) != {"et", "tc", "wt"}:
+            raise ValueError("knowledge_distillation.region_weights must contain exactly et, tc, and wt")
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 for value in weights.values()):
+            raise ValueError("knowledge_distillation region weights must be non-negative numbers")
+
+    if finetune_enabled:
+        if not enabled:
+            raise ValueError("B4 fine-tuning requires the B1 missing-modality distribution")
+        if architecture != "swinunetr":
+            raise ValueError("B4 fine-tuning requires model.architecture = 'swinunetr'")
+        actual = {mask["name"]: float(mask["probability"]) for mask in missing["training_masks"]}
+        if actual != _B1_WEIGHTED_PROBABILITIES:
+            raise ValueError(f"B4 requires the exact B1-weighted probabilities {_B1_WEIGHTED_PROBABILITIES}")
+
     validation = config.get("validation", {})
     if not isinstance(validation, dict):
         raise ValueError("validation must be a mapping")
@@ -191,7 +249,7 @@ def load_experiment_config(path):
 def config_to_argparse_defaults(config):
     """Map the small nested YAML schema onto the repository's existing argparse API."""
     defaults = {}
-    allowed_sections = set(_SECTION_ARGUMENTS) | {"missing_modality"}
+    allowed_sections = set(_SECTION_ARGUMENTS) | {"missing_modality", "finetune", "knowledge_distillation"}
     unknown_sections = set(config) - allowed_sections
     if unknown_sections:
         raise ValueError(f"Unknown YAML section(s): {', '.join(sorted(unknown_sections))}")
@@ -229,6 +287,14 @@ def config_to_argparse_defaults(config):
     checkpoint = config.get("checkpoint", {})
     defaults["selection_condition"] = checkpoint.get("selection_condition", "all")
     defaults["selection_metric"] = checkpoint.get("selection_metric", "mean_dice")
+    defaults["finetune"] = {"enabled": False, **config.get("finetune", {})}
+    defaults["knowledge_distillation"] = {
+        "enabled": False,
+        "apply_only_when_missing": "t1c",
+        "lambda_kd": 0.5,
+        "region_weights": {"et": 1.0, "tc": 1.0, "wt": 0.25},
+        **config.get("knowledge_distillation", {}),
+    }
     return defaults
 
 
@@ -253,3 +319,7 @@ def log_experiment_config(args):
         print("Training masks:")
         for mask in missing["training_masks"]:
             print("  {:8s} {} p={:.3f}".format(mask["name"], mask["values"], mask["probability"]))
+    finetune = getattr(args, "finetune", {"enabled": False})
+    kd = getattr(args, "knowledge_distillation", {"enabled": False})
+    print("Fine-tuning initialization:", finetune.get("checkpoint") if finetune.get("enabled", False) else "disabled")
+    print("Output knowledge distillation:", "enabled" if kd.get("enabled", False) else "disabled")

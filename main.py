@@ -24,7 +24,7 @@ from optimizers.lr_scheduler import LinearWarmupCosineAnnealingLR
 from torch.cuda.amp import GradScaler
 from trainer import run_training
 from models import SWINUNETR, SWINUNETR_B2, SWINUNETR_B3, build_model
-from utils.checkpoint import load_checkpoint_file, load_training_checkpoint
+from utils.checkpoint import load_checkpoint_file, load_model_weights, load_training_checkpoint
 from utils.data_utils import get_loader
 from utils.config import (
     config_to_argparse_defaults,
@@ -148,8 +148,11 @@ def main():
     args = parser.parse_args()
     args.amp = not args.noamp
     args.logdir = "./runs/" + args.logdir
+    finetune = getattr(args, "finetune", {"enabled": False})
     if args.resume is not None and (args.checkpoint is not None or args.resume_ckpt):
         parser.error("--resume cannot be combined with --checkpoint or --resume_ckpt")
+    if finetune.get("enabled", False) and (args.checkpoint is not None or args.resume_ckpt):
+        parser.error("finetune initialization cannot be combined with legacy checkpoint loading")
     if args.resume is not None and args.eval_only:
         parser.error("--resume is for continuing training; use --checkpoint for --eval_only")
     if args.distributed:
@@ -162,6 +165,7 @@ def main():
 
 
 def main_worker(gpu, args):
+    finetune = getattr(args, "finetune", {"enabled": False})
     if args.distributed:
         torch.multiprocessing.set_start_method("fork", force=True)
     np.set_printoptions(formatter={"float": "{: 0.3f}".format}, suppress=True)
@@ -196,8 +200,9 @@ def main_worker(gpu, args):
     pretrained_pth = os.path.join(pretrained_dir, model_name)
 
     model = build_model(args)
+    teacher = None
 
-    if args.eval_only and not args.resume_ckpt and args.checkpoint is None:
+    if args.eval_only and not args.resume_ckpt and args.checkpoint is None and not finetune.get("enabled", False):
         raise ValueError("--eval_only requires weights: set --resume_ckpt (and --pretrained_dir/--pretrained_model_name) or --checkpoint")
 
     if args.resume_ckpt:
@@ -228,6 +233,12 @@ def main_worker(gpu, args):
     resumed_best_acc = None
     resumed_best_epoch = None
 
+    if finetune.get("enabled", False) and args.resume is None:
+        load_model_weights(finetune["checkpoint"], model, fold=args.fold, role="fine-tuning student")
+        print("Fine-tuning starts at epoch 0 with a fresh optimizer and scheduler")
+    elif finetune.get("enabled", False):
+        print("Explicit resume: skipping fine-tuning initialization checkpoint")
+
     if args.checkpoint is not None:
         checkpoint = load_checkpoint_file(args.checkpoint)
         from collections import OrderedDict
@@ -242,6 +253,21 @@ def main_worker(gpu, args):
         print("=> loaded checkpoint '{}' (epoch {}) (bestacc {})".format(args.checkpoint, start_epoch, best_acc))
 
     model.cuda(args.gpu)
+
+    kd_config = getattr(args, "knowledge_distillation", {"enabled": False})
+    if kd_config.get("enabled", False):
+        teacher = build_model(args, use_checkpoint=False)
+        load_model_weights(kd_config["teacher_checkpoint"], teacher, fold=args.fold, role="KD teacher")
+        teacher.requires_grad_(False)
+        teacher.eval()
+        teacher.cuda(args.gpu)
+        if any(parameter.requires_grad for parameter in teacher.parameters()):
+            raise RuntimeError("KD teacher must be fully frozen")
+        student_parameters = sum(parameter.numel() for parameter in model.parameters())
+        teacher_parameters = sum(parameter.numel() for parameter in teacher.parameters())
+        if student_parameters != teacher_parameters:
+            raise RuntimeError("B4a student and B0 teacher architectures do not match")
+        print("Frozen KD teacher parameters:", teacher_parameters)
 
     if args.distributed:
         torch.cuda.set_device(args.gpu)
@@ -259,6 +285,10 @@ def main_worker(gpu, args):
         )
     else:
         raise ValueError("Unsupported Optimization Procedure: " + str(args.optim_name))
+    if teacher is not None:
+        optimized_ids = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+        if any(id(parameter) in optimized_ids for parameter in teacher.parameters()):
+            raise RuntimeError("KD teacher parameters must not be included in the optimizer")
 
     if args.lrschedule == "warmup_cosine":
         scheduler = LinearWarmupCosineAnnealingLR(
@@ -297,6 +327,7 @@ def main_worker(gpu, args):
         post_sigmoid=post_sigmoid,
         post_pred=post_pred,
         semantic_classes=semantic_classes,
+        teacher=teacher,
     )
     return accuracy
 

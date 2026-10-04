@@ -220,7 +220,7 @@ class AdaptiveExpertSwinUNETR(SwinUNETR):
             patch_embed.set_modality_mask(None)
 
 
-def build_model(args):
+def build_model(args, use_checkpoint=None):
     """Build the configured architecture without changing the stock default."""
     architecture = getattr(args, "architecture", SWINUNETR)
     model_class = {
@@ -235,7 +235,7 @@ def build_model(args):
         in_channels=args.in_channels,
         out_channels=args.out_channels,
         feature_size=args.feature_size,
-        use_checkpoint=args.use_checkpoint,
+        use_checkpoint=args.use_checkpoint if use_checkpoint is None else use_checkpoint,
     )
     if architecture == SWINUNETR_B3:
         model_kwargs["b3"] = getattr(args, "b3", None)

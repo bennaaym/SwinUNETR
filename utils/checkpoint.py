@@ -2,7 +2,9 @@
 
 import os
 import random
+import re
 import warnings
+from collections import OrderedDict
 
 import numpy as np
 import torch
@@ -74,6 +76,39 @@ def load_checkpoint_file(path):
         return torch.load(path, map_location="cpu", weights_only=False)
     except TypeError:  # PyTorch versions predating the weights_only argument.
         return torch.load(path, map_location="cpu")
+
+
+def load_model_weights(path, model, fold=None, role="model"):
+    """Load model weights only, deliberately ignoring all training state."""
+    checkpoint = load_checkpoint_file(path)
+    state_dict = checkpoint.get("state_dict", checkpoint.get("model_state_dict"))
+    if state_dict is None:
+        raise ValueError(f"{role} checkpoint '{path}' contains no model state dictionary")
+    normalized = OrderedDict()
+    for key, value in state_dict.items():
+        if key.startswith("module."):
+            key = key[len("module.") :]
+        if key.startswith("backbone."):
+            key = key[len("backbone.") :]
+        normalized[key] = value
+    model.load_state_dict(normalized, strict=True)
+
+    saved_fold = checkpoint.get("fold")
+    if saved_fold is None:
+        saved_fold = checkpoint.get("training_args", {}).get("fold")
+    path_folds = [int(value) for value in re.findall(r"(?:^|[/\\])fold[_-](\d+)(?:[/\\]|$)", path)]
+    inferred_fold = path_folds[-1] if path_folds else None
+    if fold is not None and saved_fold is not None and int(saved_fold) != int(fold):
+        raise ValueError(f"{role} checkpoint fold mismatch: checkpoint={saved_fold}, requested={fold}")
+    if fold is not None and inferred_fold is not None and inferred_fold != int(fold):
+        raise ValueError(f"{role} checkpoint path indicates fold {inferred_fold}, requested fold {fold}")
+    if fold is not None and saved_fold is None and inferred_fold is None:
+        warnings.warn(f"Could not verify fold identity for {role} checkpoint '{path}'")
+    print(f"Loaded {role} weights only:")
+    print("  path:", path)
+    print("  checkpoint epoch:", checkpoint.get("epoch", "unknown"))
+    print("  checkpoint best metric:", checkpoint.get("best_acc", checkpoint.get("best_metric", "unknown")))
+    return checkpoint
 
 
 def _validate_resume_identity(checkpoint, args):
