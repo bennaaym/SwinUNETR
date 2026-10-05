@@ -55,6 +55,15 @@ _SECTION_ARGUMENTS = {
 
 _FINETUNE_KEYS = {"enabled", "checkpoint"}
 _KD_KEYS = {"enabled", "teacher_checkpoint", "apply_only_when_missing", "lambda_kd", "region_weights"}
+_FEATURE_KD_KEYS = {
+    "enabled",
+    "teacher_checkpoint",
+    "apply_only_when_missing",
+    "lambda_feat",
+    "loss",
+    "feature_level",
+}
+_OUTPUT_KD_KEYS = {"enabled"}
 _B1_WEIGHTED_PROBABILITIES = {
     "all": 0.50,
     "no_t1n": 0.08,
@@ -192,6 +201,50 @@ def validate_experiment_config(config):
         if any(isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 for value in weights.values()):
             raise ValueError("knowledge_distillation region weights must be non-negative numbers")
 
+    feature_kd = config.get("feature_kd", {})
+    if not isinstance(feature_kd, dict):
+        raise ValueError("feature_kd must be a mapping")
+    unknown = set(feature_kd) - _FEATURE_KD_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in feature_kd: {', '.join(sorted(unknown))}")
+    feature_kd_enabled = feature_kd.get("enabled", False)
+    if not isinstance(feature_kd_enabled, bool):
+        raise ValueError("feature_kd.enabled must be true or false")
+
+    output_kd = config.get("output_kd", {})
+    if not isinstance(output_kd, dict):
+        raise ValueError("output_kd must be a mapping")
+    unknown = set(output_kd) - _OUTPUT_KD_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in output_kd: {', '.join(sorted(unknown))}")
+    output_kd_enabled = output_kd.get("enabled", kd_enabled)
+    if not isinstance(output_kd_enabled, bool):
+        raise ValueError("output_kd.enabled must be true or false")
+    if output_kd_enabled != kd_enabled:
+        raise ValueError(
+            "output_kd.enabled must match knowledge_distillation.enabled; "
+            "knowledge_distillation remains the backward-compatible B4a configuration"
+        )
+
+    if feature_kd_enabled:
+        if not finetune_enabled:
+            raise ValueError("feature distillation requires finetune.enabled = true")
+        if architecture != "swinunetr":
+            raise ValueError("B4b feature distillation requires model.architecture = 'swinunetr'")
+        if kd_enabled or output_kd_enabled:
+            raise ValueError("B4b feature distillation must not enable output/logit distillation")
+        if not feature_kd.get("teacher_checkpoint"):
+            raise ValueError("feature_kd.teacher_checkpoint is required")
+        if feature_kd.get("apply_only_when_missing", "t1c") != "t1c":
+            raise ValueError("B4b feature distillation must apply only when t1c is missing")
+        lambda_feat = feature_kd.get("lambda_feat", 0.1)
+        if isinstance(lambda_feat, bool) or not isinstance(lambda_feat, (int, float)) or lambda_feat < 0:
+            raise ValueError("feature_kd.lambda_feat must be a non-negative number")
+        if feature_kd.get("loss", "l1") != "l1":
+            raise ValueError("B4b feature_kd.loss must be 'l1'")
+        if feature_kd.get("feature_level", "deepest_encoder") != "deepest_encoder":
+            raise ValueError("B4b feature_kd.feature_level must be 'deepest_encoder'")
+
     if finetune_enabled:
         if not enabled:
             raise ValueError("B4 fine-tuning requires the B1 missing-modality distribution")
@@ -249,7 +302,13 @@ def load_experiment_config(path):
 def config_to_argparse_defaults(config):
     """Map the small nested YAML schema onto the repository's existing argparse API."""
     defaults = {}
-    allowed_sections = set(_SECTION_ARGUMENTS) | {"missing_modality", "finetune", "knowledge_distillation"}
+    allowed_sections = set(_SECTION_ARGUMENTS) | {
+        "missing_modality",
+        "finetune",
+        "knowledge_distillation",
+        "feature_kd",
+        "output_kd",
+    }
     unknown_sections = set(config) - allowed_sections
     if unknown_sections:
         raise ValueError(f"Unknown YAML section(s): {', '.join(sorted(unknown_sections))}")
@@ -295,6 +354,19 @@ def config_to_argparse_defaults(config):
         "region_weights": {"et": 1.0, "tc": 1.0, "wt": 0.25},
         **config.get("knowledge_distillation", {}),
     }
+    # Do not add B4b-only argparse attributes to legacy configurations.  The
+    # runtime uses getattr fallbacks, keeping old resolved configs unchanged.
+    if "feature_kd" in config:
+        defaults["feature_kd"] = {
+            "enabled": False,
+            "apply_only_when_missing": "t1c",
+            "lambda_feat": 0.1,
+            "loss": "l1",
+            "feature_level": "deepest_encoder",
+            **config["feature_kd"],
+        }
+    if "output_kd" in config:
+        defaults["output_kd"] = {"enabled": False, **config["output_kd"]}
     return defaults
 
 
@@ -321,5 +393,8 @@ def log_experiment_config(args):
             print("  {:8s} {} p={:.3f}".format(mask["name"], mask["values"], mask["probability"]))
     finetune = getattr(args, "finetune", {"enabled": False})
     kd = getattr(args, "knowledge_distillation", {"enabled": False})
+    feature_kd = getattr(args, "feature_kd", {"enabled": False})
     print("Fine-tuning initialization:", finetune.get("checkpoint") if finetune.get("enabled", False) else "disabled")
     print("Output knowledge distillation:", "enabled" if kd.get("enabled", False) else "disabled")
+    if feature_kd.get("enabled", False):
+        print("B4b feature KD enabled")

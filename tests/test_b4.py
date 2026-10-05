@@ -94,6 +94,8 @@ class B4Tests(unittest.TestCase):
                 defaults = config_to_argparse_defaults(load_experiment_config(path))
                 self.assertEqual(defaults["finetune"], {"enabled": False})
                 self.assertFalse(defaults["knowledge_distillation"]["enabled"])
+                self.assertNotIn("feature_kd", defaults)
+                self.assertNotIn("output_kd", defaults)
 
     def test_kd_uses_project_channel_order_and_detaches_teacher(self):
         student = torch.tensor([[[[[0.2]]], [[[-0.4]]], [[[1.1]]]]], requires_grad=True)

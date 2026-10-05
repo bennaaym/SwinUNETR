@@ -11,6 +11,11 @@ SWINUNETR = "swinunetr"
 SWINUNETR_B2 = "swinunetr_b2"
 SWINUNETR_B3 = "swinunetr_b3"
 
+# MONAI 1.1.0 SwinUNETR.forward names the output of encoder10 ``dec4`` and
+# passes it directly to decoder5 as the decoder's deepest input.
+DEEPEST_ENCODER_FEATURE_LEVEL = "deepest_encoder"
+DEEPEST_ENCODER_FEATURE_TENSOR = "dec4 (encoder10 output)"
+
 
 class ModalitySpecificPatchEmbed(nn.Module):
     """Four independent MONAI patch embeddings followed by fixed concatenation."""
@@ -246,3 +251,33 @@ def supports_modality_mask(model):
     """Return whether a possibly DDP-wrapped model accepts an availability mask."""
     unwrapped = model.module if hasattr(model, "module") else model
     return bool(getattr(unwrapped, "supports_modality_mask", False))
+
+
+def forward_with_deepest_feature(model, inputs, modality_mask=None):
+    """Return normal logits and MONAI SwinUNETR's ``dec4`` bottleneck tensor.
+
+    A short-lived hook avoids changing the model class, state dict, or normal
+    forward contract used by B0--B4a.  ``encoder10`` consumes
+    ``hidden_states_out[4]`` and its output is the first argument to
+    ``decoder5``, so this is the deepest encoded representation immediately
+    before decoder reconstruction.
+    """
+    unwrapped = model.module if hasattr(model, "module") else model
+    if not hasattr(unwrapped, "encoder10"):
+        raise TypeError("Deepest-feature extraction requires a MONAI-style SwinUNETR with encoder10")
+    captured = []
+
+    def capture_dec4(_module, _inputs, output):
+        captured.append(output)
+
+    handle = unwrapped.encoder10.register_forward_hook(capture_dec4)
+    try:
+        if supports_modality_mask(model) and modality_mask is not None:
+            logits = model(inputs, modality_mask=modality_mask)
+        else:
+            logits = model(inputs)
+    finally:
+        handle.remove()
+    if len(captured) != 1:
+        raise RuntimeError(f"Expected one encoder10 feature tensor, captured {len(captured)}")
+    return logits, captured[0]

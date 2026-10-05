@@ -23,7 +23,14 @@ import torch.utils.data.distributed
 from optimizers.lr_scheduler import LinearWarmupCosineAnnealingLR
 from torch.cuda.amp import GradScaler
 from trainer import run_training
-from models import SWINUNETR, SWINUNETR_B2, SWINUNETR_B3, build_model
+from models import (
+    DEEPEST_ENCODER_FEATURE_LEVEL,
+    DEEPEST_ENCODER_FEATURE_TENSOR,
+    SWINUNETR,
+    SWINUNETR_B2,
+    SWINUNETR_B3,
+    build_model,
+)
 from utils.checkpoint import load_checkpoint_file, load_model_weights, load_training_checkpoint
 from utils.data_utils import get_loader
 from utils.config import (
@@ -255,9 +262,11 @@ def main_worker(gpu, args):
     model.cuda(args.gpu)
 
     kd_config = getattr(args, "knowledge_distillation", {"enabled": False})
-    if kd_config.get("enabled", False):
+    feature_kd_config = getattr(args, "feature_kd", {"enabled": False})
+    active_kd_config = kd_config if kd_config.get("enabled", False) else feature_kd_config
+    if active_kd_config.get("enabled", False):
         teacher = build_model(args, use_checkpoint=False)
-        load_model_weights(kd_config["teacher_checkpoint"], teacher, fold=args.fold, role="KD teacher")
+        load_model_weights(active_kd_config["teacher_checkpoint"], teacher, fold=args.fold, role="KD teacher")
         teacher.requires_grad_(False)
         teacher.eval()
         teacher.cuda(args.gpu)
@@ -266,8 +275,23 @@ def main_worker(gpu, args):
         student_parameters = sum(parameter.numel() for parameter in model.parameters())
         teacher_parameters = sum(parameter.numel() for parameter in teacher.parameters())
         if student_parameters != teacher_parameters:
-            raise RuntimeError("B4a student and B0 teacher architectures do not match")
+            raise RuntimeError("Student and B0 teacher architectures do not match")
         print("Frozen KD teacher parameters:", teacher_parameters)
+        if feature_kd_config.get("enabled", False):
+            feature_shape = (
+                args.batch_size,
+                args.feature_size * 16,
+                args.roi_x // 32,
+                args.roi_y // 32,
+                args.roi_z // 32,
+            )
+            print("B4b feature KD enabled")
+            print("Selected feature level:", DEEPEST_ENCODER_FEATURE_LEVEL)
+            print("Selected feature tensor:", DEEPEST_ENCODER_FEATURE_TENSOR)
+            print("Teacher feature shape:", feature_shape)
+            print("Student feature shape:", feature_shape)
+            print("lambda_feat:", float(feature_kd_config["lambda_feat"]))
+            print("Output/logit KD disabled")
 
     if args.distributed:
         torch.cuda.set_device(args.gpu)
