@@ -62,6 +62,18 @@ def feature_kd_loss(student_feature, teacher_feature):
     return torch.mean(torch.abs(student_feature - teacher_feature.detach()))
 
 
+def residual_prediction_loss(delta_pred, teacher_feature, student_feature):
+    """B4c L1 residual objective with an explicitly detached target."""
+    if delta_pred.shape != student_feature.shape or teacher_feature.shape != student_feature.shape:
+        raise ValueError(
+            "B4c residual tensors must have identical shapes: pred={} teacher={} student={}".format(
+                tuple(delta_pred.shape), tuple(teacher_feature.shape), tuple(student_feature.shape)
+            )
+        )
+    delta_target = (teacher_feature - student_feature).detach()
+    return torch.mean(torch.abs(delta_pred - delta_target)), delta_target
+
+
 def _condition_names(sample_masks, missing_modality):
     configured = missing_modality.get("training_masks", [])
     lookup = {tuple(mask["values"]): mask["name"] for mask in configured}
@@ -88,6 +100,8 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     run_weighted_kd_loss = AverageMeter()
     run_feature_kd_loss = AverageMeter()
     run_weighted_feature_kd_loss = AverageMeter()
+    run_delta_loss = AverageMeter()
+    run_weighted_delta_loss = AverageMeter()
     run_kd_regions = {name: AverageMeter() for name in ("et", "tc", "wt")}
     kd_batches = 0
     teacher_calls = 0
@@ -97,9 +111,11 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     kd_enabled = kd_config.get("enabled", False)
     feature_kd_config = getattr(args, "feature_kd", {"enabled": False})
     feature_kd_enabled = feature_kd_config.get("enabled", False)
-    if kd_enabled and feature_kd_enabled:
-        raise ValueError("Output/logit KD and feature KD cannot be enabled together")
-    if (kd_enabled or feature_kd_enabled) and teacher is None:
+    compensation_config = getattr(args, "feature_compensation", {"enabled": False})
+    compensation_enabled = compensation_config.get("enabled", False)
+    if sum(bool(value) for value in (kd_enabled, feature_kd_enabled, compensation_enabled)) > 1:
+        raise ValueError("Output KD, feature KD, and feature compensation are mutually exclusive")
+    if (kd_enabled or feature_kd_enabled or compensation_enabled) and teacher is None:
         raise ValueError("Knowledge distillation is enabled but no teacher was provided")
     teacher_parameter_versions = (
         [parameter._version for parameter in teacher.parameters()] if teacher is not None else []
@@ -115,15 +131,15 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         # selection then asks MetaTensor to decollate advanced-index metadata,
         # which can fail. Transforms are complete here and KD does not consume
         # spatial metadata, so unwrap only the KD path; legacy runs are untouched.
-        if (kd_enabled or feature_kd_enabled) and isinstance(x_full, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled) and isinstance(x_full, MetaTensor):
             x_full = x_full.as_tensor()
-        if (kd_enabled or feature_kd_enabled) and isinstance(target, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled) and isinstance(target, MetaTensor):
             target = target.as_tensor()
         data, batch_mask_counts, sample_masks = apply_random_modality_mask(
             x_full, getattr(args, "missing_modality", {"enabled": False}), return_mask=True
         )
-        if feature_kd_enabled:
-            # B4b explicitly derives both views from this one post-transform
+        if feature_kd_enabled or compensation_enabled:
+            # B4b/B4c explicitly derive both views from this one post-transform
             # tensor: clone for the student, then mask only that clone.
             data = x_full.clone()
             data.mul_(sample_masks.view(data.shape[0], data.shape[1], 1, 1, 1))
@@ -134,7 +150,12 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             param.grad = None
         with autocast(enabled=args.amp):
             kd_active = sample_masks.eq(sample_masks.new_tensor([1, 0, 1, 1])).all(dim=1)
-            if feature_kd_enabled and kd_active.any():
+            compensation_state = None
+            if compensation_enabled and kd_active.any():
+                logits, compensation_state = model(
+                    data, modality_mask=sample_masks, return_compensation=True
+                )
+            elif feature_kd_enabled and kd_active.any():
                 logits, student_feature = forward_with_deepest_feature(
                     model, data, modality_mask=sample_masks
                 )
@@ -148,6 +169,8 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             weighted_kd_loss = logits.new_zeros(())
             feat_loss = logits.new_zeros(())
             weighted_feat_loss = logits.new_zeros(())
+            delta_loss = logits.new_zeros(())
+            weighted_delta_loss = logits.new_zeros(())
             kd_region_losses = {name: logits.new_zeros(()) for name in ("et", "tc", "wt")}
             if kd_enabled and kd_active.any():
                 kd_indices = torch.nonzero(kd_active, as_tuple=False).flatten()
@@ -202,6 +225,47 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                 feat_loss = feature_kd_loss(selected_student_feature, teacher_feature)
                 weighted_feat_loss = float(feature_kd_config["lambda_feat"]) * feat_loss
                 loss = segmentation_loss + weighted_feat_loss
+            elif compensation_enabled and kd_active.any():
+                kd_indices = torch.nonzero(kd_active, as_tuple=False).flatten()
+                student_input = data.index_select(0, kd_indices)
+                teacher_input = x_full.index_select(0, kd_indices)
+                if torch.count_nonzero(student_input[:, 1]).item() != 0:
+                    raise RuntimeError("Missing-T1c student input is not exactly zero")
+                expected_student_input = teacher_input.clone()
+                expected_student_input[:, 1] = 0
+                if not torch.equal(student_input, expected_student_input):
+                    raise RuntimeError(
+                        "Student and teacher must share one augmented crop and differ only by zeroed T1c"
+                    )
+                if compensation_state is None:
+                    raise RuntimeError("B4c compensation state was not returned for a no-T1c batch")
+                with torch.no_grad():
+                    _teacher_logits, teacher_feature = forward_with_deepest_feature(
+                        teacher, teacher_input
+                    )
+                teacher_calls += 1
+                kd_batches += 1
+                student_feature = compensation_state["student_feature"].index_select(0, kd_indices)
+                delta_pred = compensation_state["delta_pred"].index_select(0, kd_indices)
+                compensated_feature = compensation_state["compensated_feature"].index_select(
+                    0, kd_indices
+                )
+                decoder5_input = compensation_state["decoder5_input"].index_select(0, kd_indices)
+                if teacher.training or teacher_feature.requires_grad:
+                    raise RuntimeError("B4c teacher must be frozen and remain in eval mode")
+                if not student_feature.requires_grad or not compensated_feature.requires_grad:
+                    raise RuntimeError("B4c student and compensated features must retain gradients")
+                if not torch.equal(compensated_feature, decoder5_input):
+                    raise RuntimeError("B4c Fcomp was not passed to decoder5")
+                delta_loss, delta_target = residual_prediction_loss(
+                    delta_pred, teacher_feature, student_feature
+                )
+                if delta_target.requires_grad:
+                    raise RuntimeError("B4c delta target must be detached")
+                weighted_delta_loss = float(compensation_config["lambda_delta"]) * delta_loss
+                loss = segmentation_loss + weighted_delta_loss
+                student_feature_shape = tuple(student_feature.shape)
+                teacher_feature_shape = tuple(teacher_feature.shape)
         if args.amp:
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -227,6 +291,10 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             active_samples = int(kd_active.sum().item())
             run_feature_kd_loss.update(feat_loss.item(), n=active_samples)
             run_weighted_feature_kd_loss.update(weighted_feat_loss.item(), n=active_samples)
+        if compensation_enabled and kd_active.any():
+            active_samples = int(kd_active.sum().item())
+            run_delta_loss.update(delta_loss.item(), n=active_samples)
+            run_weighted_delta_loss.update(weighted_delta_loss.item(), n=active_samples)
         if args.rank == 0:
             if getattr(args, "finetune", {}).get("enabled", False):
                 fields = [
@@ -251,6 +319,14 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                             "feature_kd_active: {}".format(bool(kd_active.any())),
                             "feature_kd_loss: {:.4f}".format(feat_loss.item()),
                             "weighted_feature_kd_loss: {:.4f}".format(weighted_feat_loss.item()),
+                        ]
+                    )
+                if compensation_enabled:
+                    fields.extend(
+                        [
+                            "feature_compensation_active: {}".format(bool(kd_active.any())),
+                            "delta_loss: {:.4f}".format(delta_loss.item()),
+                            "weighted_delta_loss: {:.4f}".format(weighted_delta_loss.item()),
                         ]
                     )
                 fields.extend(
@@ -295,12 +371,15 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         "weighted_kd_loss": float(run_weighted_kd_loss.avg),
         "feature_kd_loss": float(run_feature_kd_loss.avg),
         "weighted_feature_kd_loss": float(run_weighted_feature_kd_loss.avg),
+        "delta_loss": float(run_delta_loss.avg),
+        "weighted_delta_loss": float(run_weighted_delta_loss.avg),
         "kd_et_loss": float(run_kd_regions["et"].avg),
         "kd_tc_loss": float(run_kd_regions["tc"].avg),
         "kd_wt_loss": float(run_kd_regions["wt"].avg),
         "total_loss": float(run_loss.avg),
         "kd_batches": int(kd_batches),
         "teacher_calls": int(teacher_calls),
+        "feature_compensation_active": bool(compensation_enabled and kd_batches > 0),
         "student_feature_shape": student_feature_shape,
         "teacher_feature_shape": teacher_feature_shape,
         "mask_counts": dict(mask_counts),
@@ -570,6 +649,14 @@ def run_training(
                     epoch,
                 )
                 writer.add_scalar("training/feature_kd_active_batches", metrics.get("kd_batches", 0), epoch)
+            if getattr(args, "feature_compensation", {}).get("enabled", False):
+                writer.add_scalar("training/delta_loss", metrics.get("delta_loss", 0.0), epoch)
+                writer.add_scalar(
+                    "training/weighted_delta_loss", metrics.get("weighted_delta_loss", 0.0), epoch
+                )
+                writer.add_scalar(
+                    "training/feature_compensation_active_batches", metrics.get("kd_batches", 0), epoch
+                )
             for name, count in metrics.get("mask_counts", {}).items():
                 writer.add_scalar(f"training/modality_count/{name}", count, epoch)
         b_new_best = False

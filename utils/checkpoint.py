@@ -91,7 +91,20 @@ def load_model_weights(path, model, fold=None, role="model"):
         if key.startswith("backbone."):
             key = key[len("backbone.") :]
         normalized[key] = value
-    model.load_state_dict(normalized, strict=True)
+    if getattr(model, "allows_missing_compensation_weights", False):
+        incompatible = model.load_state_dict(normalized, strict=False)
+        expected_missing = {
+            name for name in model.state_dict() if name.startswith("feature_compensation.")
+        }
+        actual_missing = set(incompatible.missing_keys)
+        if actual_missing not in (set(), expected_missing) or incompatible.unexpected_keys:
+            raise RuntimeError(
+                "B4c base checkpoint mismatch: missing={} unexpected={}".format(
+                    incompatible.missing_keys, incompatible.unexpected_keys
+                )
+            )
+    else:
+        model.load_state_dict(normalized, strict=True)
 
     saved_fold = checkpoint.get("fold")
     if saved_fold is None:
@@ -141,7 +154,7 @@ def _restore_rng_state(checkpoint):
         else:
             try:
                 torch.cuda.set_rng_state_all(cuda_state)
-            except (RuntimeError, ValueError) as error:
+            except (RuntimeError, ValueError, IndexError) as error:
                 warnings.warn("Could not restore all CUDA RNG states: {}".format(error))
 
 

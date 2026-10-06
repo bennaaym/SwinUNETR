@@ -17,6 +17,101 @@ DEEPEST_ENCODER_FEATURE_LEVEL = "deepest_encoder"
 DEEPEST_ENCODER_FEATURE_TENSOR = "dec4 (encoder10 output)"
 
 
+class DeepFeatureCompensation(nn.Module):
+    """Small shape-preserving residual predictor used only by B4c."""
+
+    def __init__(self, channels, zero_init_output=True):
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv3d(channels, channels, kernel_size=1, bias=False),
+            nn.InstanceNorm3d(channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(channels, channels, kernel_size=1, bias=True),
+        )
+        if zero_init_output:
+            nn.init.zeros_(self.layers[-1].weight)
+            nn.init.zeros_(self.layers[-1].bias)
+
+    def forward(self, feature):
+        return self.layers(feature)
+
+
+class FeatureCompensatedSwinUNETR(SwinUNETR):
+    """B4c student that replaces ``dec4`` by ``dec4 + C(dec4)`` for no-T1c.
+
+    With no modality mask (or any mask other than no-T1c), ``forward`` calls
+    MONAI's stock implementation. Thus legacy model construction and forward
+    contracts remain unchanged, and B4c's non-no-T1c path is stock too.
+    """
+
+    supports_modality_mask = True
+    allows_missing_compensation_weights = True
+
+    def __init__(self, *args, zero_init_output=True, **kwargs):
+        feature_size = kwargs.get("feature_size", 24)
+        super().__init__(*args, **kwargs)
+        self.feature_compensation = DeepFeatureCompensation(
+            feature_size * 16, zero_init_output=zero_init_output
+        )
+
+    @staticmethod
+    def _active_mask(modality_mask, batch_size, device):
+        if modality_mask is None:
+            return torch.zeros(batch_size, dtype=torch.bool, device=device)
+        mask = torch.as_tensor(modality_mask, device=device)
+        if mask.ndim == 1:
+            mask = mask.unsqueeze(0)
+        if mask.ndim != 2 or mask.shape[1] != 4:
+            raise ValueError(f"Expected modality mask [B, 4], got {tuple(mask.shape)}")
+        if mask.shape[0] == 1 and batch_size != 1:
+            mask = mask.expand(batch_size, -1)
+        if mask.shape[0] != batch_size:
+            raise ValueError(
+                f"Modality mask batch size {mask.shape[0]} does not match input batch {batch_size}"
+            )
+        no_t1c = mask.new_tensor([1, 0, 1, 1])
+        return mask.eq(no_t1c).all(dim=1)
+
+    def forward(self, x_in, modality_mask=None, return_compensation=False):
+        active = self._active_mask(modality_mask, x_in.shape[0], x_in.device)
+        if not active.any():
+            logits = super().forward(x_in)
+            if return_compensation:
+                return logits, None
+            return logits
+
+        # MONAI 1.1.0 SwinUNETR.forward verbatim through encoder10.
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+
+        active_indices = torch.nonzero(active, as_tuple=False).flatten()
+        active_feature = dec4.index_select(0, active_indices)
+        active_delta = self.feature_compensation(active_feature)
+        delta_pred = torch.zeros_like(dec4).index_copy(0, active_indices, active_delta)
+        compensated_feature = dec4 + delta_pred
+
+        # B4c's sole architectural change: decoder5 consumes Fcomp, not Fs.
+        dec3 = self.decoder5(compensated_feature, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, enc2)
+        dec0 = self.decoder2(dec1, enc1)
+        out = self.decoder1(dec0, enc0)
+        logits = self.out(out)
+        if not return_compensation:
+            return logits
+        return logits, {
+            "active_mask": active,
+            "student_feature": dec4,
+            "delta_pred": delta_pred,
+            "compensated_feature": compensated_feature,
+            "decoder5_input": compensated_feature,
+        }
+
+
 class ModalitySpecificPatchEmbed(nn.Module):
     """Four independent MONAI patch embeddings followed by fixed concatenation."""
 
@@ -225,7 +320,7 @@ class AdaptiveExpertSwinUNETR(SwinUNETR):
             patch_embed.set_modality_mask(None)
 
 
-def build_model(args, use_checkpoint=None):
+def build_model(args, use_checkpoint=None, feature_compensation=None):
     """Build the configured architecture without changing the stock default."""
     architecture = getattr(args, "architecture", SWINUNETR)
     model_class = {
@@ -235,6 +330,14 @@ def build_model(args, use_checkpoint=None):
     }.get(architecture)
     if model_class is None:
         raise ValueError(f"Unsupported model architecture: {architecture}")
+    compensation_config = getattr(args, "feature_compensation", {"enabled": False})
+    compensation_enabled = compensation_config.get("enabled", False)
+    if feature_compensation is not None:
+        compensation_enabled = feature_compensation
+    if compensation_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("Feature compensation requires architecture='swinunetr'")
+        model_class = FeatureCompensatedSwinUNETR
     model_kwargs = dict(
         img_size=(args.roi_x, args.roi_y, args.roi_z),
         in_channels=args.in_channels,
@@ -244,6 +347,8 @@ def build_model(args, use_checkpoint=None):
     )
     if architecture == SWINUNETR_B3:
         model_kwargs["b3"] = getattr(args, "b3", None)
+    if compensation_enabled:
+        model_kwargs["zero_init_output"] = compensation_config.get("zero_init_output", True)
     return model_class(**model_kwargs)
 
 

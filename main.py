@@ -158,8 +158,13 @@ def main():
     finetune = getattr(args, "finetune", {"enabled": False})
     if args.resume is not None and (args.checkpoint is not None or args.resume_ckpt):
         parser.error("--resume cannot be combined with --checkpoint or --resume_ckpt")
-    if finetune.get("enabled", False) and (args.checkpoint is not None or args.resume_ckpt):
-        parser.error("finetune initialization cannot be combined with legacy checkpoint loading")
+    if finetune.get("enabled", False) and (
+        args.resume_ckpt or (args.checkpoint is not None and not args.eval_only)
+    ):
+        parser.error(
+            "finetune initialization cannot be combined with legacy checkpoint loading "
+            "except for --eval_only"
+        )
     if args.resume is not None and args.eval_only:
         parser.error("--resume is for continuing training; use --checkpoint for --eval_only")
     if args.distributed:
@@ -240,11 +245,13 @@ def main_worker(gpu, args):
     resumed_best_acc = None
     resumed_best_epoch = None
 
-    if finetune.get("enabled", False) and args.resume is None:
+    if finetune.get("enabled", False) and args.resume is None and args.checkpoint is None:
         load_model_weights(finetune["checkpoint"], model, fold=args.fold, role="fine-tuning student")
         print("Fine-tuning starts at epoch 0 with a fresh optimizer and scheduler")
-    elif finetune.get("enabled", False):
+    elif finetune.get("enabled", False) and args.resume is not None:
         print("Explicit resume: skipping fine-tuning initialization checkpoint")
+    elif finetune.get("enabled", False) and args.checkpoint is not None:
+        print("Eval-only checkpoint load: skipping fine-tuning initialization checkpoint")
 
     if args.checkpoint is not None:
         checkpoint = load_checkpoint_file(args.checkpoint)
@@ -263,9 +270,17 @@ def main_worker(gpu, args):
 
     kd_config = getattr(args, "knowledge_distillation", {"enabled": False})
     feature_kd_config = getattr(args, "feature_kd", {"enabled": False})
-    active_kd_config = kd_config if kd_config.get("enabled", False) else feature_kd_config
-    if active_kd_config.get("enabled", False):
-        teacher = build_model(args, use_checkpoint=False)
+    compensation_config = getattr(args, "feature_compensation", {"enabled": False})
+    if kd_config.get("enabled", False):
+        active_kd_config = kd_config
+    elif feature_kd_config.get("enabled", False):
+        active_kd_config = feature_kd_config
+    else:
+        active_kd_config = compensation_config
+    # The teacher is training-only. Eval-only B4c uses the saved student and
+    # compensation weights and must not load or construct a teacher.
+    if active_kd_config.get("enabled", False) and not args.eval_only:
+        teacher = build_model(args, use_checkpoint=False, feature_compensation=False)
         load_model_weights(active_kd_config["teacher_checkpoint"], teacher, fold=args.fold, role="KD teacher")
         teacher.requires_grad_(False)
         teacher.eval()
@@ -274,8 +289,12 @@ def main_worker(gpu, args):
             raise RuntimeError("KD teacher must be fully frozen")
         student_parameters = sum(parameter.numel() for parameter in model.parameters())
         teacher_parameters = sum(parameter.numel() for parameter in teacher.parameters())
-        if student_parameters != teacher_parameters:
-            raise RuntimeError("Student and B0 teacher architectures do not match")
+        compensation_parameters = sum(
+            parameter.numel()
+            for parameter in getattr(model, "feature_compensation", torch.nn.Module()).parameters()
+        )
+        if student_parameters - compensation_parameters != teacher_parameters:
+            raise RuntimeError("Student backbone and B0 teacher architectures do not match")
         print("Frozen KD teacher parameters:", teacher_parameters)
         if feature_kd_config.get("enabled", False):
             feature_shape = (
@@ -292,13 +311,38 @@ def main_worker(gpu, args):
             print("Student feature shape:", feature_shape)
             print("lambda_feat:", float(feature_kd_config["lambda_feat"]))
             print("Output/logit KD disabled")
+        if compensation_config.get("enabled", False):
+            feature_shape = (
+                args.batch_size,
+                args.feature_size * 16,
+                args.roi_x // 32,
+                args.roi_y // 32,
+                args.roi_z // 32,
+            )
+            print("B4c feature compensation enabled")
+            print("Selected feature level:", DEEPEST_ENCODER_FEATURE_LEVEL)
+            print("Selected feature tensor:", DEEPEST_ENCODER_FEATURE_TENSOR)
+            print("Teacher feature shape:", feature_shape)
+            print("Student feature shape:", feature_shape)
+            print("Compensation input shape:", feature_shape)
+            print("Compensation output shape:", feature_shape)
+            print("lambda_delta:", float(compensation_config["lambda_delta"]))
+            print("Output/logit KD disabled")
+            print("B4b feature KD disabled")
+            print("Compensation parameters:", compensation_parameters)
+            print("Total model/trainable parameters:", student_parameters)
 
     if args.distributed:
         torch.cuda.set_device(args.gpu)
         if args.norm_name == "batch":
             model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
         model.cuda(args.gpu)
-        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], output_device=args.gpu)
+        model = torch.nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=[args.gpu],
+            output_device=args.gpu,
+            find_unused_parameters=getattr(args, "feature_compensation", {}).get("enabled", False),
+        )
     if args.optim_name == "adam":
         optimizer = torch.optim.Adam(model.parameters(), lr=args.optim_lr, weight_decay=args.reg_weight)
     elif args.optim_name == "adamw":

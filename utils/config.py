@@ -64,6 +64,15 @@ _FEATURE_KD_KEYS = {
     "feature_level",
 }
 _OUTPUT_KD_KEYS = {"enabled"}
+_FEATURE_COMPENSATION_KEYS = {
+    "enabled",
+    "teacher_checkpoint",
+    "apply_only_when_missing",
+    "feature_level",
+    "lambda_delta",
+    "delta_loss",
+    "zero_init_output",
+}
 _B1_WEIGHTED_PROBABILITIES = {
     "all": 0.50,
     "no_t1n": 0.08,
@@ -226,6 +235,38 @@ def validate_experiment_config(config):
             "knowledge_distillation remains the backward-compatible B4a configuration"
         )
 
+    feature_compensation = config.get("feature_compensation", {})
+    if not isinstance(feature_compensation, dict):
+        raise ValueError("feature_compensation must be a mapping")
+    unknown = set(feature_compensation) - _FEATURE_COMPENSATION_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown key(s) in feature_compensation: {', '.join(sorted(unknown))}"
+        )
+    compensation_enabled = feature_compensation.get("enabled", False)
+    if not isinstance(compensation_enabled, bool):
+        raise ValueError("feature_compensation.enabled must be true or false")
+    if compensation_enabled:
+        if not finetune_enabled:
+            raise ValueError("feature compensation requires finetune.enabled = true")
+        if architecture != "swinunetr":
+            raise ValueError("B4c feature compensation requires model.architecture = 'swinunetr'")
+        if kd_enabled or output_kd_enabled or feature_kd_enabled:
+            raise ValueError("B4c must not enable output/logit KD or B4b feature KD")
+        if not feature_compensation.get("teacher_checkpoint"):
+            raise ValueError("feature_compensation.teacher_checkpoint is required")
+        if feature_compensation.get("apply_only_when_missing", "t1c") != "t1c":
+            raise ValueError("B4c feature compensation must apply only when t1c is missing")
+        if feature_compensation.get("feature_level", "deepest_encoder") != "deepest_encoder":
+            raise ValueError("B4c feature_compensation.feature_level must be 'deepest_encoder'")
+        lambda_delta = feature_compensation.get("lambda_delta", 0.1)
+        if isinstance(lambda_delta, bool) or not isinstance(lambda_delta, (int, float)) or lambda_delta < 0:
+            raise ValueError("feature_compensation.lambda_delta must be a non-negative number")
+        if feature_compensation.get("delta_loss", "l1") != "l1":
+            raise ValueError("B4c feature_compensation.delta_loss must be 'l1'")
+        if not isinstance(feature_compensation.get("zero_init_output", True), bool):
+            raise ValueError("feature_compensation.zero_init_output must be true or false")
+
     if feature_kd_enabled:
         if not finetune_enabled:
             raise ValueError("feature distillation requires finetune.enabled = true")
@@ -308,6 +349,7 @@ def config_to_argparse_defaults(config):
         "knowledge_distillation",
         "feature_kd",
         "output_kd",
+        "feature_compensation",
     }
     unknown_sections = set(config) - allowed_sections
     if unknown_sections:
@@ -367,6 +409,16 @@ def config_to_argparse_defaults(config):
         }
     if "output_kd" in config:
         defaults["output_kd"] = {"enabled": False, **config["output_kd"]}
+    if "feature_compensation" in config:
+        defaults["feature_compensation"] = {
+            "enabled": False,
+            "apply_only_when_missing": "t1c",
+            "feature_level": "deepest_encoder",
+            "lambda_delta": 0.1,
+            "delta_loss": "l1",
+            "zero_init_output": True,
+            **config["feature_compensation"],
+        }
     return defaults
 
 
@@ -394,7 +446,12 @@ def log_experiment_config(args):
     finetune = getattr(args, "finetune", {"enabled": False})
     kd = getattr(args, "knowledge_distillation", {"enabled": False})
     feature_kd = getattr(args, "feature_kd", {"enabled": False})
+    feature_compensation = getattr(args, "feature_compensation", {"enabled": False})
     print("Fine-tuning initialization:", finetune.get("checkpoint") if finetune.get("enabled", False) else "disabled")
     print("Output knowledge distillation:", "enabled" if kd.get("enabled", False) else "disabled")
     if feature_kd.get("enabled", False):
         print("B4b feature KD enabled")
+    print(
+        "B4c feature compensation:",
+        "enabled" if feature_compensation.get("enabled", False) else "disabled",
+    )
