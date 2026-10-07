@@ -20,13 +20,19 @@ ORACLE_MODES = (
     "oracle_deep_skip3",
     "oracle_multiscale",
     "teacher_full_reference",
+    "oracle_progressive_1",
+    "oracle_progressive_2",
+    "oracle_progressive_3",
+    "oracle_progressive_4",
+    "oracle_progressive_5",
+    "oracle_progressive_6",
+    "oracle_only_deep",
+    "oracle_only_decoder5_skip",
+    "oracle_only_decoder4_skip",
+    "oracle_only_decoder3_skip",
+    "oracle_only_decoder2_skip",
+    "oracle_only_decoder1_skip",
 )
-TEACHER_MODES = {
-    "oracle_deep",
-    "oracle_deep_skip3",
-    "oracle_multiscale",
-    "teacher_full_reference",
-}
 FEATURE_NAMES = (
     "deep",
     "decoder5_skip",
@@ -42,11 +48,54 @@ MODE_SUBSTITUTIONS = {
     "oracle_deep_skip3": ("deep", "decoder5_skip"),
     "oracle_multiscale": FEATURE_NAMES,
     "teacher_full_reference": FEATURE_NAMES,
+    **{
+        f"oracle_progressive_{level_count}": FEATURE_NAMES[:level_count]
+        for level_count in range(1, len(FEATURE_NAMES) + 1)
+    },
+    **{
+        f"oracle_only_{feature_name}": (feature_name,)
+        for feature_name in FEATURE_NAMES
+    },
 }
+
+# Public localization aliases reuse the already validated canonical paths.
+MODE_ALIASES = {
+    "oracle_progressive_1": "oracle_deep",
+    "oracle_progressive_2": "oracle_deep_skip3",
+    "oracle_progressive_6": "oracle_multiscale",
+    "oracle_only_deep": "oracle_deep",
+}
+TEACHER_MODES = set(ORACLE_MODES) - {"no_comp", "learned_comp"}
+METRIC_NAMES = ("ET", "TC", "WT", "mean")
 
 
 def mode_needs_teacher(mode):
     return mode in TEACHER_MODES
+
+
+def canonical_mode(mode):
+    return MODE_ALIASES.get(mode, mode)
+
+
+def _localization_modes(config):
+    localization = config.get("localization", {})
+    if not localization.get("enabled", False):
+        return list(config["modes"])
+    modes = ["learned_comp"]
+    if localization.get("progressive", False):
+        modes.extend(f"oracle_progressive_{index}" for index in range(1, 7))
+    if localization.get("per_scale", False):
+        modes.extend(f"oracle_only_{name}" for name in FEATURE_NAMES)
+    return modes
+
+
+def _unique_canonical_modes(modes):
+    result = []
+    for mode in modes:
+        canonical = canonical_mode(mode)
+        if canonical not in result:
+            result.append(canonical)
+    return result
 
 
 class OracleEvaluator:
@@ -112,7 +161,7 @@ class OracleEvaluator:
                 f"teacher={tuple(teacher_tensor.shape)}"
             )
             result[name] = teacher_tensor
-        if mode in ("oracle_deep", "oracle_deep_skip3", "oracle_multiscale"):
+        if mode != "teacher_full_reference" and selected:
             fs = student_features["deep"]
             ft = teacher_features["deep"]
             oracle_sum = fs + (ft - fs)
@@ -259,18 +308,36 @@ def _verify_learned_reference(metrics, config):
 
 
 def _result_payload(args, config, results, evaluator, complete):
+    modes = _localization_modes(config)
+    localization_enabled = config.get("localization", {}).get("enabled", False)
     learned = results.get("learned_comp")
     deltas = {}
     if learned:
-        for mode in ("oracle_deep", "oracle_deep_skip3", "oracle_multiscale"):
+        delta_modes = [
+            mode for mode in modes
+            if mode not in ("no_comp", "learned_comp", "teacher_full_reference")
+        ]
+        for mode in delta_modes:
             if mode in results:
                 deltas[mode] = {
                     f"delta_{name}": results[mode][name] - learned[name]
-                    for name in ("ET", "TC", "WT", "mean")
+                    for name in METRIC_NAMES
                 }
+    incremental = {}
+    if localization_enabled and learned:
+        previous = learned
+        for index in range(1, 7):
+            mode = f"oracle_progressive_{index}"
+            if mode not in results:
+                break
+            incremental[mode] = {
+                f"delta_{name}": results[mode][name] - previous[name]
+                for name in METRIC_NAMES
+            }
+            previous = results[mode]
     return {
         "status": "complete" if complete else "in_progress",
-        "completed_modes": [mode for mode in config["modes"] if mode in results],
+        "completed_modes": [mode for mode in modes if mode in results],
         "student_checkpoint": config["student_checkpoint"],
         "teacher_checkpoint": config.get("teacher_checkpoint"),
         "fold": args.fold,
@@ -280,21 +347,83 @@ def _result_payload(args, config, results, evaluator, complete):
         "roi": [args.roi_x, args.roi_y, args.roi_z],
         "sw_batch_size": args.sw_batch_size,
         "overlap": args.infer_overlap,
-        "oracle_modes": list(config["modes"]),
+        "oracle_modes": modes,
         "feature_substitution_mapping": {
             mode: {name: ("teacher" if name in MODE_SUBSTITUTIONS[mode] else "student") for name in FEATURE_NAMES}
-            for mode in config["modes"]
+            for mode in modes
         },
         "decoder_owner": {
             mode: ("teacher" if mode == "teacher_full_reference" else "student")
-            for mode in config["modes"]
+            for mode in modes
         },
         "metrics": results,
         "deltas_relative_to_learned_comp": deltas,
+        "incremental_deltas_relative_to_previous_progressive_level": incremental,
+        "aliases_reused": {
+            mode: canonical_mode(mode) for mode in modes if canonical_mode(mode) != mode
+        },
         "feature_shapes": evaluator.feature_shapes,
         "oracle_identity_max_abs_error": evaluator.oracle_identity_max_abs_error,
         "oracle_identity_tolerance": evaluator.oracle_identity_tolerance,
     }
+
+
+def _format_localization_table(payload, modes, incremental=False):
+    lines = [
+        "Mode                              Teacher levels          ET       TC       WT     Mean"
+        + ("  Delta mean vs previous" if incremental else "  Delta mean vs learned_comp"),
+        "-" * (105 if incremental else 108),
+    ]
+    learned = payload["metrics"].get("learned_comp")
+    if learned:
+        lines.append(
+            f"{'learned_comp':33s} {'none':20s} {learned['ET']:.6f} {learned['TC']:.6f} "
+            f"{learned['WT']:.6f} {learned['mean']:.6f} {'n/a':>23s}"
+        )
+    for mode in modes:
+        if mode not in payload["metrics"]:
+            continue
+        values = payload["metrics"][mode]
+        selected = MODE_SUBSTITUTIONS[mode]
+        indices = [FEATURE_NAMES.index(name) for name in selected]
+        levels = (
+            f"L{indices[0]}-L{indices[-1]}" if len(indices) > 1
+            else f"L{indices[0]}"
+        )
+        if incremental:
+            delta = payload["incremental_deltas_relative_to_previous_progressive_level"].get(
+                mode, {}
+            ).get("delta_mean")
+        else:
+            delta = payload["deltas_relative_to_learned_comp"].get(mode, {}).get("delta_mean")
+        delta_text = "n/a" if delta is None else f"{delta:+.6f}"
+        lines.append(
+            f"{mode:33s} {levels:20s} {values['ET']:.6f} {values['TC']:.6f} "
+            f"{values['WT']:.6f} {values['mean']:.6f} {delta_text:>23s}"
+        )
+    return "\n".join(lines)
+
+
+def _localization_report(payload):
+    progressive = [f"oracle_progressive_{index}" for index in range(1, 7)]
+    per_scale = [f"oracle_only_{name}" for name in FEATURE_NAMES]
+    metadata = {
+        key: payload[key]
+        for key in (
+            "status", "student_checkpoint", "teacher_checkpoint", "fold", "roi",
+            "overlap", "sw_batch_size", "channel_order", "feature_substitution_mapping",
+            "feature_shapes", "aliases_reused",
+        )
+    }
+    return (
+        "ORACLE LOCALIZATION DIAGNOSTICS\n\n"
+        + json.dumps(metadata, indent=2)
+        + "\n\nTABLE A — Progressive\n"
+        + _format_localization_table(payload, progressive, incremental=True)
+        + "\n\nTABLE B — Per-scale\n"
+        + _format_localization_table(payload, per_scale, incremental=False)
+        + "\n"
+    )
 
 
 def _atomic_write(path, content):
@@ -309,24 +438,47 @@ def _atomic_write(path, content):
 def _save_results(args, config, results, evaluator, complete=False):
     """Atomically checkpoint all result artifacts after every completed mode."""
     os.makedirs(args.logdir, exist_ok=True)
+    localization_enabled = config.get("localization", {}).get("enabled", False)
+    modes = _localization_modes(config)
+    filenames = (
+        "oracle_localization_results.json",
+        "oracle_localization_results.csv",
+        "oracle_localization_diagnostics.txt",
+    ) if localization_enabled else (
+        "oracle_results.json", "oracle_results.csv", "oracle_diagnostics.txt"
+    )
     output_paths = [
         os.path.join(args.logdir, filename)
-        for filename in ("oracle_results.json", "oracle_results.csv", "oracle_diagnostics.txt")
+        for filename in filenames
     ]
     payload = _result_payload(args, config, results, evaluator, complete)
     delta_fields = ["delta_ET", "delta_TC", "delta_WT", "delta_mean"]
     csv_stream = io.StringIO(newline="")
-    writer = csv.DictWriter(
-        csv_stream, fieldnames=["mode", "ET", "TC", "WT", "mean", *delta_fields]
-    )
+    fields = ["mode"]
+    if localization_enabled:
+        fields.extend(["canonical_mode", "teacher_levels"])
+    fields.extend(["ET", "TC", "WT", "mean", *delta_fields])
+    if localization_enabled:
+        fields.append("delta_mean_vs_previous_level")
+    writer = csv.DictWriter(csv_stream, fieldnames=fields)
     writer.writeheader()
-    for mode in config["modes"]:
+    for mode in modes:
         if mode in results:
-            writer.writerow({
+            row = {
                 "mode": mode,
                 **results[mode],
                 **payload["deltas_relative_to_learned_comp"].get(mode, {}),
-            })
+            }
+            if localization_enabled:
+                selected = MODE_SUBSTITUTIONS[mode]
+                row.update({
+                    "canonical_mode": canonical_mode(mode),
+                    "teacher_levels": "+".join(selected) if selected else "none",
+                    "delta_mean_vs_previous_level": payload[
+                        "incremental_deltas_relative_to_previous_progressive_level"
+                    ].get(mode, {}).get("delta_mean", ""),
+                })
+            writer.writerow(row)
     diagnostics = {
         "status": payload["status"],
         "completed_modes": payload["completed_modes"],
@@ -342,20 +494,26 @@ def _save_results(args, config, results, evaluator, complete=False):
         "feature_shapes": evaluator.feature_shapes,
         "oracle_identity_max_abs_error": evaluator.oracle_identity_max_abs_error,
         "oracle_identity_tolerance": evaluator.oracle_identity_tolerance,
+        "aliases_reused": payload["aliases_reused"],
     }
+    diagnostics_content = json.dumps(diagnostics, indent=2) + "\n"
+    if localization_enabled:
+        diagnostics_content = _localization_report(payload)
     # JSON is the resume commit marker, so publish it after the derived files.
     _atomic_write(output_paths[1], csv_stream.getvalue())
-    _atomic_write(output_paths[2], json.dumps(diagnostics, indent=2) + "\n")
+    _atomic_write(output_paths[2], diagnostics_content)
     _atomic_write(output_paths[0], json.dumps(payload, indent=2) + "\n")
     print(
         "Saved oracle progress ({}/{} modes) to {}".format(
-            len(results), len(config["modes"]), args.logdir
+            len(results), len(modes), args.logdir
         )
     )
 
 
 def _load_partial_results(args, config, evaluator):
-    path = os.path.join(args.logdir, "oracle_results.json")
+    localization_enabled = config.get("localization", {}).get("enabled", False)
+    filename = "oracle_localization_results.json" if localization_enabled else "oracle_results.json"
+    path = os.path.join(args.logdir, filename)
     if not os.path.exists(path):
         return {}
     with open(path, encoding="utf-8") as stream:
@@ -366,7 +524,7 @@ def _load_partial_results(args, config, evaluator):
         "student_checkpoint": config["student_checkpoint"],
         "teacher_checkpoint": config.get("teacher_checkpoint"),
         "fold": args.fold,
-        "oracle_modes": list(config["modes"]),
+        "oracle_modes": _localization_modes(config),
     }
     mismatches = {
         key: (payload.get(key), value)
@@ -376,7 +534,7 @@ def _load_partial_results(args, config, evaluator):
     if mismatches:
         raise RuntimeError(f"Existing oracle progress belongs to a different run: {mismatches}")
     results = payload.get("metrics", {})
-    if not isinstance(results, dict) or not set(results).issubset(config["modes"]):
+    if not isinstance(results, dict) or not set(results).issubset(_localization_modes(config)):
         raise RuntimeError(f"Invalid oracle progress file: {path}")
     evaluator.feature_shapes.update(payload.get("feature_shapes", {}))
     evaluator.oracle_identity_max_abs_error.update(
@@ -392,7 +550,7 @@ def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid
     config = args.oracle_evaluation
     if not args.eval_only:
         raise AssertionError("Oracle evaluation is an evaluation-only diagnostic.")
-    modes = list(config["modes"])
+    modes = _localization_modes(config)
     student.eval()
     if teacher is not None:
         teacher.eval()
@@ -409,12 +567,20 @@ def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid
     if "learned_comp" in results:
         _verify_learned_reference(results["learned_comp"], config)
     # Validate normal B4c behavior before any oracle substitution is trusted.
-    execution_order = (["learned_comp"] if "learned_comp" in modes else []) + [
-        mode for mode in modes if mode != "learned_comp"
-    ]
+    execution_order = _unique_canonical_modes(modes)
+    if "learned_comp" in execution_order:
+        execution_order.remove("learned_comp")
+        execution_order.insert(0, "learned_comp")
     with torch.inference_mode():
         for mode in execution_order:
-            if mode in results:
+            aliases = [name for name in modes if canonical_mode(name) == mode]
+            completed_aliases = [name for name in aliases if name in results]
+            if completed_aliases:
+                reference = results[completed_aliases[0]]
+                if any(results[name] != reference for name in completed_aliases[1:]):
+                    raise RuntimeError(f"Inconsistent resumed alias metrics for {mode}")
+                for name in aliases:
+                    results[name] = dict(reference)
                 print("Skipping completed oracle mode:", mode)
                 continue
             print("Oracle feature-substitution diagnostic:", mode)
@@ -425,21 +591,39 @@ def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid
             if mode_needs_teacher(mode):
                 print("  teacher input: [T1n, T1c, T2w, T2f]")
                 print("  teacher eval/frozen: true/true")
-            results[mode] = _evaluate_mode(
+            metrics = _evaluate_mode(
                 evaluator, mode, loader, acc_func, args, post_sigmoid, post_pred
             )
             if mode == "learned_comp":
-                _verify_learned_reference(results[mode], config)
+                _verify_learned_reference(metrics, config)
+            for name in aliases:
+                results[name] = dict(metrics)
             _save_results(args, config, results, evaluator, complete=False)
     _save_results(args, config, results, evaluator, complete=True)
-    print("Mode                    ET       TC       WT       Mean")
-    print("--------------------------------------------------------")
-    for mode in modes:
-        values = results[mode]
-        print(f"{mode:23s} {values['ET']:.6f} {values['TC']:.6f} {values['WT']:.6f} {values['mean']:.6f}")
+    localization_enabled = config.get("localization", {}).get("enabled", False)
+    if localization_enabled:
+        payload = _result_payload(args, config, results, evaluator, complete=True)
+        print("TABLE A — Progressive")
+        print(_format_localization_table(
+            payload, [f"oracle_progressive_{index}" for index in range(1, 7)], incremental=True
+        ))
+        print("\nTABLE B — Per-scale")
+        print(_format_localization_table(
+            payload, [f"oracle_only_{name}" for name in FEATURE_NAMES], incremental=False
+        ))
+    else:
+        print("Mode                    ET       TC       WT       Mean")
+        print("--------------------------------------------------------")
+        for mode in modes:
+            values = results[mode]
+            print(f"{mode:23s} {values['ET']:.6f} {values['TC']:.6f} {values['WT']:.6f} {values['mean']:.6f}")
     learned = results.get("learned_comp")
     if learned:
-        for mode in ("oracle_deep", "oracle_deep_skip3", "oracle_multiscale"):
+        delta_modes = [
+            mode for mode in modes
+            if mode not in ("no_comp", "learned_comp", "teacher_full_reference")
+        ]
+        for mode in delta_modes:
             if mode in results:
                 print(
                     f"{mode} deltas vs learned_comp: "

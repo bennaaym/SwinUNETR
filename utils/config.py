@@ -80,7 +80,22 @@ _ORACLE_MODES = {
     "oracle_deep_skip3",
     "oracle_multiscale",
     "teacher_full_reference",
+    *(f"oracle_progressive_{index}" for index in range(1, 7)),
+    "oracle_only_deep",
+    "oracle_only_decoder5_skip",
+    "oracle_only_decoder4_skip",
+    "oracle_only_decoder3_skip",
+    "oracle_only_decoder2_skip",
+    "oracle_only_decoder1_skip",
 }
+_ORACLE_FEATURE_LEVELS = [
+    "deep",
+    "decoder5_skip",
+    "decoder4_skip",
+    "decoder3_skip",
+    "decoder2_skip",
+    "decoder1_skip",
+]
 _ORACLE_KEYS = {
     "enabled",
     "modes",
@@ -91,6 +106,7 @@ _ORACLE_KEYS = {
     "learned_comp_reference",
     "learned_comp_tolerance",
     "diagnostics",
+    "localization",
 }
 _B1_WEIGHTED_PROBABILITIES = {
     "all": 0.50,
@@ -142,11 +158,35 @@ def validate_experiment_config(config):
             raise ValueError("Oracle evaluation requires t1c_channel_index: 1")
         if not oracle.get("student_checkpoint"):
             raise ValueError("oracle_evaluation.student_checkpoint is required")
-        teacher_modes = {"oracle_deep", "oracle_deep_skip3", "oracle_multiscale", "teacher_full_reference"}
-        if teacher_modes.intersection(modes) and not oracle.get("teacher_checkpoint"):
+        localization = oracle.get("localization", {})
+        if not isinstance(localization, dict):
+            raise ValueError("oracle_evaluation.localization must be a mapping")
+        unknown_localization = set(localization) - {
+            "enabled", "progressive", "per_scale", "progressive_levels", "per_scale_levels"
+        }
+        if unknown_localization:
+            raise ValueError(
+                "Unknown oracle localization key(s): "
+                + ", ".join(sorted(unknown_localization))
+            )
+        for key in ("enabled", "progressive", "per_scale"):
+            if key in localization and not isinstance(localization[key], bool):
+                raise ValueError(f"oracle_evaluation.localization.{key} must be true or false")
+        localization_enabled = localization.get("enabled", False)
+        if localization_enabled and not (
+            localization.get("progressive", False) or localization.get("per_scale", False)
+        ):
+            raise ValueError("Enabled oracle localization requires progressive or per_scale")
+        for key in ("progressive_levels", "per_scale_levels"):
+            if key in localization and localization[key] != _ORACLE_FEATURE_LEVELS:
+                raise ValueError(
+                    f"oracle_evaluation.localization.{key} must preserve the verified feature hierarchy"
+                )
+        teacher_modes = set(_ORACLE_MODES) - {"no_comp", "learned_comp"}
+        if (teacher_modes.intersection(modes) or localization_enabled) and not oracle.get("teacher_checkpoint"):
             raise ValueError("oracle_evaluation.teacher_checkpoint is required by the selected modes")
-        substitution_modes = {"oracle_deep", "oracle_deep_skip3", "oracle_multiscale"}
-        if substitution_modes.intersection(modes) and "learned_comp" not in modes:
+        substitution_modes = teacher_modes - {"teacher_full_reference"}
+        if (substitution_modes.intersection(modes) or localization_enabled) and "learned_comp" not in modes:
             raise ValueError("Oracle substitution modes require learned_comp as the validation reference")
         diagnostics = oracle.get("diagnostics", {})
         if not isinstance(diagnostics, dict):
@@ -463,6 +503,11 @@ def config_to_argparse_defaults(config):
             "enabled": False,
             "missing_modality": "t1c",
             "t1c_channel_index": 1,
+            "localization": {
+                "enabled": False,
+                "progressive": False,
+                "per_scale": False,
+            },
             "diagnostics": {
                 "print_feature_shapes": True,
                 "verify_inputs": True,

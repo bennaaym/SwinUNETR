@@ -237,10 +237,9 @@ def main_worker(gpu, args):
             if parameter_count != 63_373_893:
                 raise RuntimeError(f"Unexpected B4c parameter count: {parameter_count}")
         model.cuda(args.gpu)
-        teacher_modes = {
-            "oracle_deep", "oracle_deep_skip3", "oracle_multiscale", "teacher_full_reference"
-        }
-        if teacher_modes.intersection(oracle_config["modes"]):
+        teacher_modes = set(oracle_config["modes"]) - {"no_comp", "learned_comp"}
+        localization_enabled = oracle_config.get("localization", {}).get("enabled", False)
+        if teacher_modes or localization_enabled:
             teacher = build_model(args, use_checkpoint=False, feature_compensation=False)
             load_model_weights(
                 oracle_config["teacher_checkpoint"], teacher, fold=args.fold, role="B0 oracle teacher"

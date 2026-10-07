@@ -10,13 +10,19 @@ import torch
 from models import build_model
 from oracle_evaluator import (
     FEATURE_NAMES,
+    MODE_ALIASES,
     MODE_SUBSTITUTIONS,
     OracleEvaluator,
+    canonical_mode,
     mode_needs_teacher,
     run_oracle_evaluation,
 )
 from utils.checkpoint import load_model_weights
-from utils.config import config_to_argparse_defaults, load_experiment_config
+from utils.config import (
+    config_to_argparse_defaults,
+    load_experiment_config,
+    validate_experiment_config,
+)
 
 
 class AddBlock(torch.nn.Module):
@@ -116,7 +122,10 @@ class OracleEvaluatorTests(unittest.TestCase):
 
     def test_oracles_bypass_compensation(self):
         _, _, paired = paired_input()
-        for mode in ("oracle_deep", "oracle_deep_skip3", "oracle_multiscale"):
+        localization_modes = [f"oracle_progressive_{index}" for index in range(1, 7)] + [
+            f"oracle_only_{name}" for name in FEATURE_NAMES
+        ]
+        for mode in ("oracle_deep", "oracle_deep_skip3", "oracle_multiscale", *localization_modes):
             with self.subTest(mode=mode):
                 before = self.student.feature_compensation.calls
                 self.evaluator.predict_patch(paired, mode)
@@ -218,6 +227,66 @@ class OracleEvaluatorTests(unittest.TestCase):
         self.assertEqual(MODE_SUBSTITUTIONS["oracle_deep"], ("deep",))
         self.assertEqual(MODE_SUBSTITUTIONS["oracle_deep_skip3"], ("deep", "decoder5_skip"))
         self.assertEqual(MODE_SUBSTITUTIONS["oracle_multiscale"], FEATURE_NAMES)
+        for index in range(1, 7):
+            self.assertEqual(
+                MODE_SUBSTITUTIONS[f"oracle_progressive_{index}"], FEATURE_NAMES[:index]
+            )
+
+    def test_per_scale_mapping_selects_exactly_one_level(self):
+        for name in FEATURE_NAMES:
+            mode = f"oracle_only_{name}"
+            self.assertEqual(MODE_SUBSTITUTIONS[mode], (name,))
+
+    def test_all_localization_substitutions_use_exact_declared_sources(self):
+        sf = {name: torch.full((1,), index, dtype=torch.float32) for index, name in enumerate(FEATURE_NAMES)}
+        tf = {name: torch.full((1,), index + 10, dtype=torch.float32) for index, name in enumerate(FEATURE_NAMES)}
+        modes = [f"oracle_progressive_{index}" for index in range(1, 7)] + [
+            f"oracle_only_{name}" for name in FEATURE_NAMES
+        ]
+        for mode in modes:
+            with self.subTest(mode=mode):
+                selected = set(MODE_SUBSTITUTIONS[mode])
+                result = self.evaluator._substitute(mode, sf, tf)
+                for name in FEATURE_NAMES:
+                    self.assertIs(result[name], tf[name] if name in selected else sf[name])
+
+    def test_per_scale_forward_uses_one_teacher_level_and_student_decoder(self):
+        _, _, paired = paired_input()
+        missing, full = OracleEvaluator.split_paired_patch(paired)
+        sf = OracleEvaluator._encode(self.student, missing)
+        tf = OracleEvaluator._encode(self.teacher, full)
+        for selected in FEATURE_NAMES:
+            with self.subTest(selected=selected):
+                teacher_decoder_calls = len(self.teacher.decoder5.inputs)
+                self.evaluator.predict_patch(paired, f"oracle_only_{selected}")
+                observed = (
+                    self.student.decoder5.inputs[-1][0],
+                    self.student.decoder5.inputs[-1][1],
+                    self.student.decoder4.inputs[-1][1],
+                    self.student.decoder3.inputs[-1][1],
+                    self.student.decoder2.inputs[-1][1],
+                    self.student.decoder1.inputs[-1][1],
+                )
+                for value, name in zip(observed, FEATURE_NAMES):
+                    expected = tf[name] if name == selected else sf[name]
+                    self.assertTrue(torch.equal(value, expected), name)
+                self.assertEqual(len(self.teacher.decoder5.inputs), teacher_decoder_calls)
+
+    def test_alias_modes_are_numerically_equivalent(self):
+        _, _, paired = paired_input()
+        for alias, canonical in MODE_ALIASES.items():
+            with self.subTest(alias=alias):
+                self.assertEqual(canonical_mode(alias), canonical)
+                actual = self.evaluator.predict_patch(paired, alias)
+                expected = self.evaluator.predict_patch(paired, canonical)
+                self.assertTrue(torch.equal(actual, expected))
+
+    def test_teacher_decoder_is_only_used_for_full_reference(self):
+        _, _, paired = paired_input()
+        self.evaluator.predict_patch(paired, "oracle_progressive_6")
+        self.assertEqual(len(self.teacher.decoder5.inputs), 0)
+        self.evaluator.predict_patch(paired, "teacher_full_reference")
+        self.assertEqual(len(self.teacher.decoder5.inputs), 1)
 
     @patch.object(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
     @patch("oracle_evaluator._evaluate_mode", return_value={"ET": .3, "TC": .4, "WT": .8, "mean": .5})
@@ -244,6 +313,37 @@ class OracleEvaluatorTests(unittest.TestCase):
         args = SimpleNamespace(eval_only=False, oracle_evaluation={"enabled": True})
         with self.assertRaisesRegex(AssertionError, "evaluation-only"):
             run_oracle_evaluation(self.student, None, [], None, args, None, None)
+
+    @patch.object(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+    @patch("oracle_evaluator._evaluate_mode", return_value={"ET": .3, "TC": .4, "WT": .8, "mean": .5})
+    def test_localization_runner_reuses_aliases_and_writes_isolated_outputs(self, evaluate_mode):
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(
+                eval_only=True, oracle_evaluation={
+                    "enabled": True, "modes": ["learned_comp"],
+                    "localization": {"enabled": True, "progressive": True, "per_scale": True},
+                    "missing_modality": "t1c", "t1c_channel_index": 1,
+                    "student_checkpoint": "student.pt", "teacher_checkpoint": "teacher.pt",
+                    "diagnostics": {"print_feature_shapes": False},
+                }, logdir=directory, fold=2, roi_x=96, roi_y=96, roi_z=96,
+                sw_batch_size=4, infer_overlap=.5, amp=False, rank=0,
+            )
+            results = run_oracle_evaluation(
+                self.student, self.teacher, [], object(), args, object(), object()
+            )
+            self.assertEqual(evaluate_mode.call_count, 12)
+            self.assertEqual(len(results), 13)
+            for alias, canonical in MODE_ALIASES.items():
+                matching = [name for name in results if canonical_mode(name) == canonical]
+                if alias in results:
+                    self.assertTrue(all(results[name] == results[alias] for name in matching))
+            for filename in (
+                "oracle_localization_results.json",
+                "oracle_localization_results.csv",
+                "oracle_localization_diagnostics.txt",
+            ):
+                self.assertTrue(os.path.isfile(os.path.join(directory, filename)))
+            self.assertFalse(os.path.exists(os.path.join(directory, "oracle_results.json")))
 
     @patch("oracle_evaluator._evaluate_mode")
     def test_results_are_saved_after_each_mode_and_interrupted_runs_resume(self, evaluate_mode):
@@ -285,7 +385,17 @@ class OracleCompatibilityTests(unittest.TestCase):
         historical = config_to_argparse_defaults(load_experiment_config("configs/b0_full_modalities_fold2.yaml"))
         self.assertTrue(oracle["eval_only"])
         self.assertTrue(oracle["oracle_evaluation"]["enabled"])
+        self.assertTrue(oracle["oracle_evaluation"]["localization"]["enabled"])
         self.assertNotIn("oracle_evaluation", historical)
+
+    def test_oracle_config_without_localization_keeps_disabled_defaults(self):
+        config = load_experiment_config("configs/b4c_oracle_fold2.yaml")
+        config["oracle_evaluation"].pop("localization")
+        validate_experiment_config(config)
+        defaults = config_to_argparse_defaults(config)
+        self.assertEqual(defaults["oracle_evaluation"]["localization"], {
+            "enabled": False, "progressive": False, "per_scale": False,
+        })
 
     def test_b4c_parameter_count_state_keys_and_checkpoint_load(self):
         defaults = config_to_argparse_defaults(load_experiment_config("configs/b4c_feature_compensation_fold2.yaml"))

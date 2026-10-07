@@ -94,6 +94,24 @@ oracle_evaluation:
     - oracle_deep_skip3
     - oracle_multiscale
     - teacher_full_reference
+  localization:
+    enabled: true
+    progressive: true
+    per_scale: true
+    progressive_levels:
+      - deep
+      - decoder5_skip
+      - decoder4_skip
+      - decoder3_skip
+      - decoder2_skip
+      - decoder1_skip
+    per_scale_levels:
+      - deep
+      - decoder5_skip
+      - decoder4_skip
+      - decoder3_skip
+      - decoder2_skip
+      - decoder1_skip
   missing_modality: t1c
   t1c_channel_index: 1
   student_checkpoint: ./runs/b4c_feature_compensation/fold_2/model.pt
