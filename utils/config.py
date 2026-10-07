@@ -73,6 +73,25 @@ _FEATURE_COMPENSATION_KEYS = {
     "delta_loss",
     "zero_init_output",
 }
+_ORACLE_MODES = {
+    "no_comp",
+    "learned_comp",
+    "oracle_deep",
+    "oracle_deep_skip3",
+    "oracle_multiscale",
+    "teacher_full_reference",
+}
+_ORACLE_KEYS = {
+    "enabled",
+    "modes",
+    "missing_modality",
+    "t1c_channel_index",
+    "student_checkpoint",
+    "teacher_checkpoint",
+    "learned_comp_reference",
+    "learned_comp_tolerance",
+    "diagnostics",
+}
 _B1_WEIGHTED_PROBABILITIES = {
     "all": 0.50,
     "no_t1n": 0.08,
@@ -95,6 +114,61 @@ def validate_experiment_config(config):
     """Validate B0/B1-specific settings once, before any training starts."""
     if not isinstance(config, dict):
         raise ValueError("YAML configuration must be a mapping")
+
+    eval_only = config.get("eval_only", False)
+    if not isinstance(eval_only, bool):
+        raise ValueError("eval_only must be true or false")
+    oracle = config.get("oracle_evaluation", {})
+    if not isinstance(oracle, dict):
+        raise ValueError("oracle_evaluation must be a mapping")
+    unknown = set(oracle) - _ORACLE_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in oracle_evaluation: {', '.join(sorted(unknown))}")
+    oracle_enabled = oracle.get("enabled", False)
+    if not isinstance(oracle_enabled, bool):
+        raise ValueError("oracle_evaluation.enabled must be true or false")
+    if oracle_enabled:
+        if not eval_only:
+            raise ValueError("Oracle evaluation is an evaluation-only diagnostic; set eval_only: true")
+        modes = oracle.get("modes")
+        if not isinstance(modes, list) or not modes or len(modes) != len(set(modes)):
+            raise ValueError("oracle_evaluation.modes must be a non-empty list of unique modes")
+        unsupported = set(modes) - _ORACLE_MODES
+        if unsupported:
+            raise ValueError(f"Unsupported oracle mode(s): {', '.join(sorted(unsupported))}")
+        if oracle.get("missing_modality", "t1c") != "t1c":
+            raise ValueError("Oracle evaluation currently supports only missing_modality: t1c")
+        if oracle.get("t1c_channel_index", 1) != 1:
+            raise ValueError("Oracle evaluation requires t1c_channel_index: 1")
+        if not oracle.get("student_checkpoint"):
+            raise ValueError("oracle_evaluation.student_checkpoint is required")
+        teacher_modes = {"oracle_deep", "oracle_deep_skip3", "oracle_multiscale", "teacher_full_reference"}
+        if teacher_modes.intersection(modes) and not oracle.get("teacher_checkpoint"):
+            raise ValueError("oracle_evaluation.teacher_checkpoint is required by the selected modes")
+        substitution_modes = {"oracle_deep", "oracle_deep_skip3", "oracle_multiscale"}
+        if substitution_modes.intersection(modes) and "learned_comp" not in modes:
+            raise ValueError("Oracle substitution modes require learned_comp as the validation reference")
+        diagnostics = oracle.get("diagnostics", {})
+        if not isinstance(diagnostics, dict):
+            raise ValueError("oracle_evaluation.diagnostics must be a mapping")
+        unknown_diagnostics = set(diagnostics) - {
+            "print_feature_shapes", "verify_inputs", "verify_oracle_identity"
+        }
+        if unknown_diagnostics:
+            raise ValueError(
+                "Unknown oracle diagnostics key(s): " + ", ".join(sorted(unknown_diagnostics))
+            )
+        if any(not isinstance(value, bool) for value in diagnostics.values()):
+            raise ValueError("oracle_evaluation diagnostics values must be true or false")
+        reference = oracle.get("learned_comp_reference")
+        if reference is not None:
+            if not isinstance(reference, dict) or set(reference) != {"ET", "TC", "WT", "mean"}:
+                raise ValueError("learned_comp_reference must contain exactly ET, TC, WT, and mean")
+            if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in reference.values()):
+                raise ValueError("learned_comp_reference values must be numbers")
+        tolerance = oracle.get("learned_comp_tolerance", 0.005)
+        if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or tolerance < 0:
+            raise ValueError("learned_comp_tolerance must be a non-negative number")
 
     missing = config.get("missing_modality", {})
     if not isinstance(missing, dict):
@@ -266,6 +340,8 @@ def validate_experiment_config(config):
             raise ValueError("B4c feature_compensation.delta_loss must be 'l1'")
         if not isinstance(feature_compensation.get("zero_init_output", True), bool):
             raise ValueError("feature_compensation.zero_init_output must be true or false")
+    if oracle_enabled and (architecture != "swinunetr" or not compensation_enabled):
+        raise ValueError("Oracle evaluation requires the B4c feature-compensated SwinUNETR student")
 
     if feature_kd_enabled:
         if not finetune_enabled:
@@ -350,6 +426,8 @@ def config_to_argparse_defaults(config):
         "feature_kd",
         "output_kd",
         "feature_compensation",
+        "oracle_evaluation",
+        "eval_only",
     }
     unknown_sections = set(config) - allowed_sections
     if unknown_sections:
@@ -378,6 +456,20 @@ def config_to_argparse_defaults(config):
                 defaults[argument_name] = values[yaml_key]
 
     defaults["missing_modality"] = config.get("missing_modality", {"enabled": False})
+    if "eval_only" in config:
+        defaults["eval_only"] = config["eval_only"]
+    if "oracle_evaluation" in config:
+        defaults["oracle_evaluation"] = {
+            "enabled": False,
+            "missing_modality": "t1c",
+            "t1c_channel_index": 1,
+            "diagnostics": {
+                "print_feature_shapes": True,
+                "verify_inputs": True,
+                "verify_oracle_identity": True,
+            },
+            **config["oracle_evaluation"],
+        }
     defaults["b3"] = config.get("model", {}).get("b3")
     validation = config.get("validation", {})
     defaults["training_validation_mask"] = validation.get("training_validation_mask", "all")

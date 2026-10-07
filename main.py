@@ -214,6 +214,51 @@ def main_worker(gpu, args):
     model = build_model(args)
     teacher = None
 
+    oracle_config = getattr(args, "oracle_evaluation", {"enabled": False})
+    if oracle_config.get("enabled", False):
+        if not args.eval_only:
+            raise AssertionError("Oracle evaluation is an evaluation-only diagnostic.")
+        if args.distributed:
+            raise ValueError("Oracle evaluation currently requires a single process/GPU")
+        student_checkpoint = load_model_weights(
+            oracle_config["student_checkpoint"], model, fold=args.fold, role="B4c oracle student"
+        )
+        saved_student_state = student_checkpoint.get(
+            "state_dict", student_checkpoint.get("model_state_dict", {})
+        )
+        saved_student_keys = {
+            key.removeprefix("module.").removeprefix("backbone.")
+            for key in saved_student_state
+        }
+        if saved_student_keys != set(model.state_dict()):
+            raise RuntimeError("Oracle student checkpoint does not exactly match the B4c state_dict")
+        if args.feature_size == 48:
+            parameter_count = sum(parameter.numel() for parameter in model.parameters())
+            if parameter_count != 63_373_893:
+                raise RuntimeError(f"Unexpected B4c parameter count: {parameter_count}")
+        model.cuda(args.gpu)
+        teacher_modes = {
+            "oracle_deep", "oracle_deep_skip3", "oracle_multiscale", "teacher_full_reference"
+        }
+        if teacher_modes.intersection(oracle_config["modes"]):
+            teacher = build_model(args, use_checkpoint=False, feature_compensation=False)
+            load_model_weights(
+                oracle_config["teacher_checkpoint"], teacher, fold=args.fold, role="B0 oracle teacher"
+            )
+            teacher.requires_grad_(False)
+            teacher.eval()
+            teacher.cuda(args.gpu)
+        post_sigmoid = Activations(sigmoid=True)
+        post_pred = AsDiscrete(argmax=False, threshold=0.5)
+        dice_acc = DiceMetric(
+            include_background=True, reduction=MetricReduction.MEAN_BATCH, get_not_nans=True
+        )
+        from oracle_evaluator import run_oracle_evaluation
+
+        return run_oracle_evaluation(
+            model, teacher, loader[1], dice_acc, args, post_sigmoid, post_pred
+        )
+
     if args.eval_only and not args.resume_ckpt and args.checkpoint is None and not finetune.get("enabled", False):
         raise ValueError("--eval_only requires weights: set --resume_ckpt (and --pretrained_dir/--pretrained_model_name) or --checkpoint")
 
