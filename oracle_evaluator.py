@@ -1,4 +1,4 @@
-"""Evaluation-only feature-substitution diagnostics for the completed B4c model."""
+"""Evaluation-only feature-substitution diagnostics for missing-modality models."""
 
 import csv
 import io
@@ -67,6 +67,7 @@ MODE_ALIASES = {
 }
 TEACHER_MODES = set(ORACLE_MODES) - {"no_comp", "learned_comp"}
 METRIC_NAMES = ("ET", "TC", "WT", "mean")
+MODALITY_TO_CHANNEL = {"t1n": 0, "t1c": 1, "t2w": 2, "t2f": 3}
 
 
 def mode_needs_teacher(mode):
@@ -81,11 +82,14 @@ def _localization_modes(config):
     localization = config.get("localization", {})
     if not localization.get("enabled", False):
         return list(config["modes"])
-    modes = ["learned_comp"]
+    multi_modality = bool(config.get("missing_modalities"))
+    modes = ["no_comp" if multi_modality else "learned_comp"]
     if localization.get("progressive", False):
         modes.extend(f"oracle_progressive_{index}" for index in range(1, 7))
     if localization.get("per_scale", False):
         modes.extend(f"oracle_only_{name}" for name in FEATURE_NAMES)
+    if multi_modality:
+        modes.append("teacher_full_reference")
     return modes
 
 
@@ -99,16 +103,27 @@ def _unique_canonical_modes(modes):
 
 
 class OracleEvaluator:
-    """Decode selected teacher encoder tensors with the frozen B4c student decoder."""
+    """Decode selected teacher encoder tensors with the frozen student decoder."""
 
-    def __init__(self, student, teacher=None, t1c_channel_index=1, diagnostics=None):
-        if not hasattr(student, "feature_compensation"):
-            raise TypeError("Oracle evaluation requires a FeatureCompensatedSwinUNETR student")
+    def __init__(
+        self, student, teacher=None, t1c_channel_index=1, diagnostics=None,
+        missing_modality="t1c", missing_channel_index=None,
+    ):
         self.student = student.module if hasattr(student, "module") else student
         self.teacher = teacher.module if hasattr(teacher, "module") else teacher
-        self.t1c_channel_index = int(t1c_channel_index)
-        if self.t1c_channel_index != 1:
-            raise ValueError("This diagnostic requires T1c at channel index 1")
+        if missing_modality not in MODALITY_TO_CHANNEL:
+            raise ValueError(f"Unsupported missing modality: {missing_modality}")
+        expected_index = MODALITY_TO_CHANNEL[missing_modality]
+        if missing_channel_index is None:
+            missing_channel_index = t1c_channel_index if missing_modality == "t1c" else expected_index
+        self.missing_modality = missing_modality
+        self.missing_channel_index = int(missing_channel_index)
+        if self.missing_channel_index != expected_index:
+            raise ValueError(
+                f"{missing_modality} must use channel {expected_index}, got {self.missing_channel_index}"
+            )
+        # Backward-compatible attribute for callers inspecting the T1c evaluator.
+        self.t1c_channel_index = self.missing_channel_index
         self.diagnostics = diagnostics or {}
         self.feature_shapes = {}
         self.oracle_identity_max_abs_error = {}
@@ -116,13 +131,13 @@ class OracleEvaluator:
         self._printed_modes = set()
 
     @staticmethod
-    def split_paired_patch(paired_patch, t1c_channel_index=1):
+    def split_paired_patch(paired_patch, missing_channel_index=1):
         if paired_patch.ndim != 5 or paired_patch.shape[1] != 8:
             raise ValueError(f"Expected paired patch [B, 8, ...], got {tuple(paired_patch.shape)}")
         x_missing_patch = paired_patch[:, :4]
         x_full_patch = paired_patch[:, 4:]
         assert x_missing_patch.shape[2:] == x_full_patch.shape[2:]
-        assert torch.count_nonzero(x_missing_patch[:, t1c_channel_index]).item() == 0
+        assert torch.count_nonzero(x_missing_patch[:, missing_channel_index]).item() == 0
         return x_missing_patch, x_full_patch
 
     @staticmethod
@@ -215,22 +230,29 @@ class OracleEvaluator:
             if patch.shape[1] != 4:
                 raise ValueError(f"Expected missing-modal patch [B, 4, ...], got {tuple(patch.shape)}")
             if self.diagnostics.get("verify_inputs", True):
-                assert torch.count_nonzero(patch[:, self.t1c_channel_index]).item() == 0
+                assert torch.count_nonzero(patch[:, self.missing_channel_index]).item() == 0
             if mode == "no_comp":
                 logits = self.student(patch)
             else:
-                mask = patch.new_tensor([1, 0, 1, 1]).view(1, 4).expand(patch.shape[0], -1)
+                if not hasattr(self.student, "feature_compensation"):
+                    raise TypeError("learned_comp requires a FeatureCompensatedSwinUNETR student")
+                mask_values = [1, 1, 1, 1]
+                mask_values[self.missing_channel_index] = 0
+                mask = patch.new_tensor(mask_values).view(1, 4).expand(patch.shape[0], -1)
                 logits = self.student(patch, modality_mask=mask)
             self._record_diagnostics(mode)
             return logits
 
         if self.teacher is None:
             raise RuntimeError(f"Mode '{mode}' requires a B0 teacher")
-        x_missing, x_full = self.split_paired_patch(patch, self.t1c_channel_index)
+        x_missing, x_full = self.split_paired_patch(patch, self.missing_channel_index)
         if self.diagnostics.get("verify_inputs", True):
             assert torch.equal(x_full, patch[:, 4:])
-            assert torch.equal(x_missing[:, :1], x_full[:, :1])
-            assert torch.equal(x_missing[:, 2:], x_full[:, 2:])
+            for channel_index in range(4):
+                if channel_index != self.missing_channel_index:
+                    assert torch.equal(
+                        x_missing[:, channel_index], x_full[:, channel_index]
+                    )
         if mode == "teacher_full_reference":
             self._record_diagnostics(mode)
             return self.teacher(x_full)
@@ -243,7 +265,7 @@ class OracleEvaluator:
 
     def infer_volume(self, full_input, mode, roi_size, sw_batch_size, overlap):
         missing = full_input.clone()
-        missing[:, self.t1c_channel_index] = 0
+        missing[:, self.missing_channel_index] = 0
         if mode_needs_teacher(mode):
             inference_input = torch.cat([missing, full_input], dim=1)
         else:
@@ -310,22 +332,23 @@ def _verify_learned_reference(metrics, config):
 def _result_payload(args, config, results, evaluator, complete):
     modes = _localization_modes(config)
     localization_enabled = config.get("localization", {}).get("enabled", False)
-    learned = results.get("learned_comp")
+    baseline_mode = "no_comp" if config.get("missing_modalities") else "learned_comp"
+    baseline = results.get(baseline_mode)
     deltas = {}
-    if learned:
+    if baseline:
         delta_modes = [
             mode for mode in modes
-            if mode not in ("no_comp", "learned_comp", "teacher_full_reference")
+            if mode not in (baseline_mode, "teacher_full_reference")
         ]
         for mode in delta_modes:
             if mode in results:
                 deltas[mode] = {
-                    f"delta_{name}": results[mode][name] - learned[name]
+                    f"delta_{name}": results[mode][name] - baseline[name]
                     for name in METRIC_NAMES
                 }
     incremental = {}
-    if localization_enabled and learned:
-        previous = learned
+    if localization_enabled and baseline:
+        previous = baseline
         for index in range(1, 7):
             mode = f"oracle_progressive_{index}"
             if mode not in results:
@@ -342,7 +365,8 @@ def _result_payload(args, config, results, evaluator, complete):
         "teacher_checkpoint": config.get("teacher_checkpoint"),
         "fold": args.fold,
         "missing_modality": config["missing_modality"],
-        "t1c_channel_index": config["t1c_channel_index"],
+        "missing_channel_index": evaluator.missing_channel_index,
+        "t1c_channel_index": config.get("t1c_channel_index", 1),
         "channel_order": ["t1n", "t1c", "t2w", "t2f"],
         "roi": [args.roi_x, args.roi_y, args.roi_z],
         "sw_batch_size": args.sw_batch_size,
@@ -357,7 +381,10 @@ def _result_payload(args, config, results, evaluator, complete):
             for mode in modes
         },
         "metrics": results,
-        "deltas_relative_to_learned_comp": deltas,
+        "baseline_mode": baseline_mode,
+        "deltas_relative_to_baseline": deltas,
+        # Preserve the historical key for the original T1c localization output.
+        "deltas_relative_to_learned_comp": deltas if baseline_mode == "learned_comp" else {},
         "incremental_deltas_relative_to_previous_progressive_level": incremental,
         "aliases_reused": {
             mode: canonical_mode(mode) for mode in modes if canonical_mode(mode) != mode
@@ -371,14 +398,15 @@ def _result_payload(args, config, results, evaluator, complete):
 def _format_localization_table(payload, modes, incremental=False):
     lines = [
         "Mode                              Teacher levels          ET       TC       WT     Mean"
-        + ("  Delta mean vs previous" if incremental else "  Delta mean vs learned_comp"),
+        + ("  Delta mean vs previous" if incremental else "  Delta mean vs baseline"),
         "-" * (105 if incremental else 108),
     ]
-    learned = payload["metrics"].get("learned_comp")
-    if learned:
+    baseline_mode = payload["baseline_mode"]
+    baseline = payload["metrics"].get(baseline_mode)
+    if baseline:
         lines.append(
-            f"{'learned_comp':33s} {'none':20s} {learned['ET']:.6f} {learned['TC']:.6f} "
-            f"{learned['WT']:.6f} {learned['mean']:.6f} {'n/a':>23s}"
+            f"{baseline_mode:33s} {'none':20s} {baseline['ET']:.6f} {baseline['TC']:.6f} "
+            f"{baseline['WT']:.6f} {baseline['mean']:.6f} {'n/a':>23s}"
         )
     for mode in modes:
         if mode not in payload["metrics"]:
@@ -395,7 +423,7 @@ def _format_localization_table(payload, modes, incremental=False):
                 mode, {}
             ).get("delta_mean")
         else:
-            delta = payload["deltas_relative_to_learned_comp"].get(mode, {}).get("delta_mean")
+            delta = payload["deltas_relative_to_baseline"].get(mode, {}).get("delta_mean")
         delta_text = "n/a" if delta is None else f"{delta:+.6f}"
         lines.append(
             f"{mode:33s} {levels:20s} {values['ET']:.6f} {values['TC']:.6f} "
@@ -412,7 +440,7 @@ def _localization_report(payload):
         for key in (
             "status", "student_checkpoint", "teacher_checkpoint", "fold", "roi",
             "overlap", "sw_batch_size", "channel_order", "feature_substitution_mapping",
-            "feature_shapes", "aliases_reused",
+            "feature_shapes", "aliases_reused", "missing_modality", "missing_channel_index",
         )
     }
     return (
@@ -440,13 +468,23 @@ def _save_results(args, config, results, evaluator, complete=False):
     os.makedirs(args.logdir, exist_ok=True)
     localization_enabled = config.get("localization", {}).get("enabled", False)
     modes = _localization_modes(config)
-    filenames = (
-        "oracle_localization_results.json",
-        "oracle_localization_results.csv",
-        "oracle_localization_diagnostics.txt",
-    ) if localization_enabled else (
-        "oracle_results.json", "oracle_results.csv", "oracle_diagnostics.txt"
-    )
+    active_modality = config.get("_active_modality")
+    if active_modality:
+        filenames = (
+            f"oracle_localization_{active_modality}.json",
+            f"oracle_localization_{active_modality}.csv",
+            f"oracle_localization_{active_modality}_diagnostics.txt",
+        )
+    elif localization_enabled:
+        filenames = (
+            "oracle_localization_results.json",
+            "oracle_localization_results.csv",
+            "oracle_localization_diagnostics.txt",
+        )
+    else:
+        filenames = (
+            "oracle_results.json", "oracle_results.csv", "oracle_diagnostics.txt"
+        )
     output_paths = [
         os.path.join(args.logdir, filename)
         for filename in filenames
@@ -467,7 +505,7 @@ def _save_results(args, config, results, evaluator, complete=False):
             row = {
                 "mode": mode,
                 **results[mode],
-                **payload["deltas_relative_to_learned_comp"].get(mode, {}),
+                **payload["deltas_relative_to_baseline"].get(mode, {}),
             }
             if localization_enabled:
                 selected = MODE_SUBSTITUTIONS[mode]
@@ -484,11 +522,17 @@ def _save_results(args, config, results, evaluator, complete=False):
         "completed_modes": payload["completed_modes"],
         "student_checkpoint": config["student_checkpoint"],
         "teacher_checkpoint": config.get("teacher_checkpoint"),
-        "t1c_channel_index": config["t1c_channel_index"],
-        "student_input": ["T1n", "ZERO", "T2w", "T2f"],
+        "missing_modality": config["missing_modality"],
+        "missing_channel_index": evaluator.missing_channel_index,
+        "student_input": [
+            "ZERO" if index == evaluator.missing_channel_index else name
+            for index, name in enumerate(("T1n", "T1c", "T2w", "T2f"))
+        ],
         "teacher_input": ["T1n", "T1c", "T2w", "T2f"],
         "teacher_eval_and_frozen": True,
-        "feature_compensation_used_only_by": "learned_comp",
+        "feature_compensation_used_only_by": (
+            "learned_comp" if payload["baseline_mode"] == "learned_comp" else None
+        ),
         "feature_substitution_mapping": payload["feature_substitution_mapping"],
         "decoder_owner": payload["decoder_owner"],
         "feature_shapes": evaluator.feature_shapes,
@@ -512,13 +556,17 @@ def _save_results(args, config, results, evaluator, complete=False):
 
 def _load_partial_results(args, config, evaluator):
     localization_enabled = config.get("localization", {}).get("enabled", False)
-    filename = "oracle_localization_results.json" if localization_enabled else "oracle_results.json"
+    active_modality = config.get("_active_modality")
+    if active_modality:
+        filename = f"oracle_localization_{active_modality}.json"
+    else:
+        filename = "oracle_localization_results.json" if localization_enabled else "oracle_results.json"
     path = os.path.join(args.logdir, filename)
     if not os.path.exists(path):
         return {}
     with open(path, encoding="utf-8") as stream:
         payload = json.load(stream)
-    if payload.get("status") == "complete":
+    if payload.get("status") == "complete" and not active_modality:
         raise FileExistsError(f"Refusing to overwrite completed oracle results: {path}")
     expected = {
         "student_checkpoint": config["student_checkpoint"],
@@ -541,13 +589,17 @@ def _load_partial_results(args, config, evaluator):
         payload.get("oracle_identity_max_abs_error", {})
     )
     evaluator.oracle_identity_tolerance.update(payload.get("oracle_identity_tolerance", {}))
-    print("Resuming oracle evaluation; completed modes:", sorted(results))
+    if payload.get("status") == "complete":
+        print(f"Reusing completed {active_modality} oracle localization results: {path}")
+    else:
+        print("Resuming oracle evaluation; completed modes:", sorted(results))
     return results
 
 
-def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid, post_pred):
-    """Run configured modes without gradients, then write isolated diagnostic outputs."""
-    config = args.oracle_evaluation
+def _run_oracle_single(
+    student, teacher, loader, acc_func, args, post_sigmoid, post_pred, config
+):
+    """Run one missing-modality diagnostic, returning results and whether work was done."""
     if not args.eval_only:
         raise AssertionError("Oracle evaluation is an evaluation-only diagnostic.")
     modes = _localization_modes(config)
@@ -560,7 +612,9 @@ def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid
     evaluator = OracleEvaluator(
         student,
         teacher,
-        t1c_channel_index=config["t1c_channel_index"],
+        t1c_channel_index=config.get("t1c_channel_index", 1),
+        missing_modality=config["missing_modality"],
+        missing_channel_index=MODALITY_TO_CHANNEL[config["missing_modality"]],
         diagnostics=config.get("diagnostics", {}),
     )
     results = _load_partial_results(args, config, evaluator)
@@ -571,6 +625,7 @@ def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid
     if "learned_comp" in execution_order:
         execution_order.remove("learned_comp")
         execution_order.insert(0, "learned_comp")
+    did_work = False
     with torch.inference_mode():
         for mode in execution_order:
             aliases = [name for name in modes if canonical_mode(name) == mode]
@@ -586,8 +641,13 @@ def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid
             print("Oracle feature-substitution diagnostic:", mode)
             print("  student checkpoint:", config["student_checkpoint"])
             print("  teacher checkpoint:", config.get("teacher_checkpoint") if mode_needs_teacher(mode) else "not used")
-            print("  T1c channel index:", config["t1c_channel_index"])
-            print("  student input: [T1n, ZERO, T2w, T2f]")
+            print(
+                f"  missing modality/channel: {config['missing_modality']}/"
+                f"{evaluator.missing_channel_index}"
+            )
+            student_input = ["T1n", "T1c", "T2w", "T2f"]
+            student_input[evaluator.missing_channel_index] = "ZERO"
+            print("  student input:", student_input)
             if mode_needs_teacher(mode):
                 print("  teacher input: [T1n, T1c, T2w, T2f]")
                 print("  teacher eval/frozen: true/true")
@@ -598,7 +658,10 @@ def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid
                 _verify_learned_reference(metrics, config)
             for name in aliases:
                 results[name] = dict(metrics)
+            did_work = True
             _save_results(args, config, results, evaluator, complete=False)
+    if not did_work and set(results) == set(modes) and config.get("_active_modality"):
+        return results, False
     _save_results(args, config, results, evaluator, complete=True)
     localization_enabled = config.get("localization", {}).get("enabled", False)
     if localization_enabled:
@@ -617,8 +680,9 @@ def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid
         for mode in modes:
             values = results[mode]
             print(f"{mode:23s} {values['ET']:.6f} {values['TC']:.6f} {values['WT']:.6f} {values['mean']:.6f}")
-    learned = results.get("learned_comp")
-    if learned:
+    baseline_mode = "no_comp" if config.get("missing_modalities") else "learned_comp"
+    baseline = results.get(baseline_mode)
+    if baseline:
         delta_modes = [
             mode for mode in modes
             if mode not in ("no_comp", "learned_comp", "teacher_full_reference")
@@ -626,10 +690,84 @@ def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid
         for mode in delta_modes:
             if mode in results:
                 print(
-                    f"{mode} deltas vs learned_comp: "
-                    f"ET={results[mode]['ET'] - learned['ET']:+.6f}, "
-                    f"TC={results[mode]['TC'] - learned['TC']:+.6f}, "
-                    f"WT={results[mode]['WT'] - learned['WT']:+.6f}, "
-                    f"mean={results[mode]['mean'] - learned['mean']:+.6f}"
+                    f"{mode} deltas vs {baseline_mode}: "
+                    f"ET={results[mode]['ET'] - baseline['ET']:+.6f}, "
+                    f"TC={results[mode]['TC'] - baseline['TC']:+.6f}, "
+                    f"WT={results[mode]['WT'] - baseline['WT']:+.6f}, "
+                    f"mean={results[mode]['mean'] - baseline['mean']:+.6f}"
                 )
-    return results
+    return results, did_work
+
+
+def _combined_summary(modality_results):
+    summaries = []
+    for modality, results in modality_results.items():
+        baseline = results["no_comp"]
+        single_modes = [f"oracle_only_{name}" for name in FEATURE_NAMES]
+        best_mode = max(single_modes, key=lambda mode: results[mode]["mean"])
+        best_feature = MODE_SUBSTITUTIONS[best_mode][0]
+        progressive = results["oracle_progressive_6"]
+        summaries.append({
+            "missing_modality": modality,
+            "baseline_mean": baseline["mean"],
+            "best_single_scale": best_feature,
+            "best_single_scale_mean": results[best_mode]["mean"],
+            "best_single_scale_delta": results[best_mode]["mean"] - baseline["mean"],
+            "progressive_6_mean": progressive["mean"],
+            "progressive_6_delta": progressive["mean"] - baseline["mean"],
+            "teacher_full_reference_mean": results["teacher_full_reference"]["mean"],
+        })
+    return summaries
+
+
+def _save_combined_results(args, config, modality_results):
+    summaries = _combined_summary(modality_results)
+    json_path = os.path.join(args.logdir, "oracle_localization_all_modalities.json")
+    csv_path = os.path.join(args.logdir, "oracle_localization_all_modalities.csv")
+    payload = {
+        "status": "complete",
+        "student_checkpoint": config["student_checkpoint"],
+        "teacher_checkpoint": config["teacher_checkpoint"],
+        "fold": args.fold,
+        "modalities": list(modality_results),
+        "modality_to_channel": MODALITY_TO_CHANNEL,
+        "summary": summaries,
+        "metrics": modality_results,
+    }
+    stream = io.StringIO(newline="")
+    fields = list(summaries[0]) if summaries else []
+    writer = csv.DictWriter(stream, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(summaries)
+    _atomic_write(csv_path, stream.getvalue())
+    _atomic_write(json_path, json.dumps(payload, indent=2) + "\n")
+    print("Saved combined oracle localization summary:", json_path)
+
+
+def run_oracle_evaluation(student, teacher, loader, acc_func, args, post_sigmoid, post_pred):
+    """Run configured modes without gradients, including optional modality iteration."""
+    config = args.oracle_evaluation
+    modalities = config.get("missing_modalities")
+    if not modalities:
+        results, _ = _run_oracle_single(
+            student, teacher, loader, acc_func, args, post_sigmoid, post_pred, config
+        )
+        return results
+
+    modality_results = {}
+    any_work = False
+    for modality in modalities:
+        modality_config = dict(config)
+        modality_config["missing_modality"] = modality
+        modality_config["_active_modality"] = modality
+        results, did_work = _run_oracle_single(
+            student, teacher, loader, acc_func, args, post_sigmoid, post_pred, modality_config
+        )
+        modality_results[modality] = results
+        any_work = any_work or did_work
+    combined_path = os.path.join(args.logdir, "oracle_localization_all_modalities.json")
+    if any_work or not os.path.exists(combined_path):
+        _save_combined_results(args, config, modality_results)
+    else:
+        print("All modality results are already complete; combined summary left unchanged.")
+    return modality_results

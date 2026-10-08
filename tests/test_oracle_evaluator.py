@@ -10,6 +10,7 @@ import torch
 from models import build_model
 from oracle_evaluator import (
     FEATURE_NAMES,
+    MODALITY_TO_CHANNEL,
     MODE_ALIASES,
     MODE_SUBSTITUTIONS,
     OracleEvaluator,
@@ -180,6 +181,49 @@ class OracleEvaluatorTests(unittest.TestCase):
         self.evaluator.predict_patch(paired, "teacher_full_reference")
         self.assertTrue(torch.equal(self.teacher.last_input, full))
 
+    def test_modality_channel_mapping_and_zeroing_are_generic(self):
+        self.assertEqual(
+            MODALITY_TO_CHANNEL, {"t1n": 0, "t1c": 1, "t2w": 2, "t2f": 3}
+        )
+        full = torch.stack([
+            torch.full((2, 2, 2), float(index + 1)) for index in range(4)
+        ]).unsqueeze(0)
+        for modality, missing_index in MODALITY_TO_CHANNEL.items():
+            with self.subTest(modality=modality):
+                evaluator = OracleEvaluator(
+                    self.student, self.teacher, missing_modality=modality,
+                    missing_channel_index=missing_index,
+                    diagnostics={"print_feature_shapes": False},
+                )
+                evaluator.infer_volume(
+                    full, "no_comp", roi_size=(2, 2, 2), sw_batch_size=1, overlap=0.0
+                )
+                observed = self.student.last_input
+                self.assertEqual(torch.count_nonzero(observed[:, missing_index]).item(), 0)
+                for channel_index in range(4):
+                    if channel_index != missing_index:
+                        self.assertTrue(torch.equal(
+                            observed[:, channel_index], full[:, channel_index]
+                        ))
+
+    def test_teacher_is_full_modal_for_every_missing_modality(self):
+        full = torch.stack([
+            torch.full((2, 2, 2), float(index + 1)) for index in range(4)
+        ]).unsqueeze(0)
+        for modality, missing_index in MODALITY_TO_CHANNEL.items():
+            with self.subTest(modality=modality):
+                missing = full.clone()
+                missing[:, missing_index] = 0
+                evaluator = OracleEvaluator(
+                    self.student, self.teacher, missing_modality=modality,
+                    missing_channel_index=missing_index,
+                    diagnostics={"print_feature_shapes": False, "verify_inputs": True},
+                )
+                evaluator.predict_patch(
+                    torch.cat([missing, full], dim=1), "teacher_full_reference"
+                )
+                self.assertTrue(torch.equal(self.teacher.last_input, full))
+
     def test_eight_channel_sliding_window_gives_identical_student_teacher_crops(self):
         full = torch.randn(1, 4, 4, 4, 4)
         full[:, 1] = 7.0
@@ -345,6 +389,50 @@ class OracleEvaluatorTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(directory, filename)))
             self.assertFalse(os.path.exists(os.path.join(directory, "oracle_results.json")))
 
+    @patch.object(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
+    @patch("oracle_evaluator._evaluate_mode", return_value={"ET": .3, "TC": .4, "WT": .8, "mean": .5})
+    def test_multi_modality_outputs_are_separate_and_t1c_is_untouched(self, evaluate_mode):
+        with tempfile.TemporaryDirectory() as directory:
+            t1c_path = os.path.join(directory, "oracle_localization_t1c.json")
+            with open(t1c_path, "w", encoding="utf-8") as stream:
+                stream.write("completed-t1c")
+            args = SimpleNamespace(
+                eval_only=True, oracle_evaluation={
+                    "enabled": True, "modes": ["no_comp", "teacher_full_reference"],
+                    "missing_modalities": ["t1n", "t2w", "t2f"],
+                    "localization": {"enabled": True, "progressive": True, "per_scale": True},
+                    "student_checkpoint": "runs/b1_modality_dropout_weighted/fold_2/model.pt",
+                    "teacher_checkpoint": "runs/b0_full_modalities/fold_2/model.pt",
+                    "diagnostics": {"print_feature_shapes": False},
+                }, logdir=directory, fold=2, roi_x=96, roi_y=96, roi_z=96,
+                sw_batch_size=4, infer_overlap=.5, amp=False, rank=0,
+            )
+            results = run_oracle_evaluation(
+                TinyOracleNet().eval(), self.teacher, [], object(), args, object(), object()
+            )
+            self.assertEqual(set(results), {"t1n", "t2w", "t2f"})
+            self.assertEqual(evaluate_mode.call_count, 39)
+            for modality in results:
+                for suffix in ("json", "csv"):
+                    self.assertTrue(os.path.isfile(os.path.join(
+                        directory, f"oracle_localization_{modality}.{suffix}"
+                    )))
+                with open(
+                    os.path.join(directory, f"oracle_localization_{modality}.json"),
+                    encoding="utf-8",
+                ) as stream:
+                    payload = json.load(stream)
+                self.assertEqual(payload["missing_modality"], modality)
+                self.assertEqual(payload["missing_channel_index"], MODALITY_TO_CHANNEL[modality])
+                self.assertEqual(payload["baseline_mode"], "no_comp")
+                self.assertIn("teacher_full_reference", payload["metrics"])
+            for suffix in ("json", "csv"):
+                self.assertTrue(os.path.isfile(os.path.join(
+                    directory, f"oracle_localization_all_modalities.{suffix}"
+                )))
+            with open(t1c_path, encoding="utf-8") as stream:
+                self.assertEqual(stream.read(), "completed-t1c")
+
     @patch("oracle_evaluator._evaluate_mode")
     def test_results_are_saved_after_each_mode_and_interrupted_runs_resume(self, evaluate_mode):
         metrics = {"ET": .3, "TC": .4, "WT": .8, "mean": .5}
@@ -406,6 +494,33 @@ class OracleCompatibilityTests(unittest.TestCase):
         if os.path.isfile(checkpoint_path):
             checkpoint = load_model_weights(checkpoint_path, model, fold=2, role="B4c compatibility test")
             self.assertEqual(set(checkpoint["state_dict"]), set(model.state_dict()))
+
+    def test_multi_modality_config_loads_b1_weighted_student_and_b0_teacher_paths(self):
+        defaults = config_to_argparse_defaults(
+            load_experiment_config("configs/oracle_all_modalities_fold2.yaml")
+        )
+        oracle = defaults["oracle_evaluation"]
+        self.assertEqual(
+            oracle["student_checkpoint"],
+            "./runs/b1_modality_dropout_weighted/fold_2/model.pt",
+        )
+        self.assertEqual(
+            oracle["teacher_checkpoint"], "./runs/b0_full_modalities/fold_2/model.pt"
+        )
+        model = build_model(SimpleNamespace(**defaults))
+        self.assertFalse(hasattr(model, "feature_compensation"))
+        checkpoint = load_model_weights(
+            oracle["student_checkpoint"], model, fold=2, role="B1 oracle compatibility test"
+        )
+        state = checkpoint.get("state_dict", checkpoint.get("model_state_dict"))
+        self.assertEqual(set(state), set(model.state_dict()))
+        teacher_checkpoint = load_model_weights(
+            oracle["teacher_checkpoint"], model, fold=2, role="B0 oracle compatibility test"
+        )
+        teacher_state = teacher_checkpoint.get(
+            "state_dict", teacher_checkpoint.get("model_state_dict")
+        )
+        self.assertEqual(set(teacher_state), set(model.state_dict()))
 
 
 if __name__ == "__main__":

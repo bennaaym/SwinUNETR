@@ -100,6 +100,7 @@ _ORACLE_KEYS = {
     "enabled",
     "modes",
     "missing_modality",
+    "missing_modalities",
     "t1c_channel_index",
     "student_checkpoint",
     "teacher_checkpoint",
@@ -152,10 +153,26 @@ def validate_experiment_config(config):
         unsupported = set(modes) - _ORACLE_MODES
         if unsupported:
             raise ValueError(f"Unsupported oracle mode(s): {', '.join(sorted(unsupported))}")
-        if oracle.get("missing_modality", "t1c") != "t1c":
-            raise ValueError("Oracle evaluation currently supports only missing_modality: t1c")
-        if oracle.get("t1c_channel_index", 1) != 1:
-            raise ValueError("Oracle evaluation requires t1c_channel_index: 1")
+        missing_modalities = oracle.get("missing_modalities")
+        if missing_modalities is not None:
+            valid_modalities = {"t1n", "t1c", "t2w", "t2f"}
+            if (
+                not isinstance(missing_modalities, list)
+                or not missing_modalities
+                or len(missing_modalities) != len(set(missing_modalities))
+                or not set(missing_modalities).issubset(valid_modalities)
+            ):
+                raise ValueError(
+                    "oracle_evaluation.missing_modalities must be a non-empty unique list "
+                    "containing only t1n, t1c, t2w, and t2f"
+                )
+        else:
+            if oracle.get("missing_modality", "t1c") != "t1c":
+                raise ValueError(
+                    "Use oracle_evaluation.missing_modalities for non-T1c localization"
+                )
+            if oracle.get("t1c_channel_index", 1) != 1:
+                raise ValueError("Oracle evaluation requires t1c_channel_index: 1")
         if not oracle.get("student_checkpoint"):
             raise ValueError("oracle_evaluation.student_checkpoint is required")
         localization = oracle.get("localization", {})
@@ -186,8 +203,11 @@ def validate_experiment_config(config):
         if (teacher_modes.intersection(modes) or localization_enabled) and not oracle.get("teacher_checkpoint"):
             raise ValueError("oracle_evaluation.teacher_checkpoint is required by the selected modes")
         substitution_modes = teacher_modes - {"teacher_full_reference"}
-        if (substitution_modes.intersection(modes) or localization_enabled) and "learned_comp" not in modes:
-            raise ValueError("Oracle substitution modes require learned_comp as the validation reference")
+        reference_mode = "no_comp" if missing_modalities else "learned_comp"
+        if (substitution_modes.intersection(modes) or localization_enabled) and reference_mode not in modes:
+            raise ValueError(
+                f"Oracle substitution modes require {reference_mode} as the validation reference"
+            )
         diagnostics = oracle.get("diagnostics", {})
         if not isinstance(diagnostics, dict):
             raise ValueError("oracle_evaluation.diagnostics must be a mapping")
@@ -380,8 +400,18 @@ def validate_experiment_config(config):
             raise ValueError("B4c feature_compensation.delta_loss must be 'l1'")
         if not isinstance(feature_compensation.get("zero_init_output", True), bool):
             raise ValueError("feature_compensation.zero_init_output must be true or false")
-    if oracle_enabled and (architecture != "swinunetr" or not compensation_enabled):
-        raise ValueError("Oracle evaluation requires the B4c feature-compensated SwinUNETR student")
+    if oracle_enabled:
+        if architecture != "swinunetr":
+            raise ValueError("Oracle evaluation requires model.architecture = 'swinunetr'")
+        if oracle.get("missing_modalities"):
+            if compensation_enabled:
+                raise ValueError(
+                    "Multi-modality oracle localization requires the uncompensated B1 student"
+                )
+        elif not compensation_enabled:
+            raise ValueError(
+                "Single-modality T1c oracle evaluation requires the B4c feature-compensated student"
+            )
 
     if feature_kd_enabled:
         if not finetune_enabled:

@@ -221,7 +221,7 @@ def main_worker(gpu, args):
         if args.distributed:
             raise ValueError("Oracle evaluation currently requires a single process/GPU")
         student_checkpoint = load_model_weights(
-            oracle_config["student_checkpoint"], model, fold=args.fold, role="B4c oracle student"
+            oracle_config["student_checkpoint"], model, fold=args.fold, role="oracle student"
         )
         saved_student_state = student_checkpoint.get(
             "state_dict", student_checkpoint.get("model_state_dict", {})
@@ -231,8 +231,9 @@ def main_worker(gpu, args):
             for key in saved_student_state
         }
         if saved_student_keys != set(model.state_dict()):
-            raise RuntimeError("Oracle student checkpoint does not exactly match the B4c state_dict")
-        if args.feature_size == 48:
+            raise RuntimeError("Oracle student checkpoint does not exactly match the model state_dict")
+        compensation_enabled = getattr(args, "feature_compensation", {}).get("enabled", False)
+        if args.feature_size == 48 and compensation_enabled:
             parameter_count = sum(parameter.numel() for parameter in model.parameters())
             if parameter_count != 63_373_893:
                 raise RuntimeError(f"Unexpected B4c parameter count: {parameter_count}")
