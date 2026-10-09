@@ -130,9 +130,13 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     run_delta_loss = AverageMeter()
     run_weighted_delta_loss = AverageMeter()
     run_scale_delta_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_scale_weighted_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_zero_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_relative_reductions = {scale: AverageMeter() for scale in ("24", "48", "96")}
     run_kd_regions = {name: AverageMeter() for name in ("et", "tc", "wt")}
     kd_batches = 0
     teacher_calls = 0
+    compensator_gradient_batches = 0
     student_feature_shape = None
     teacher_feature_shape = None
     kd_config = getattr(args, "knowledge_distillation", {"enabled": False})
@@ -143,9 +147,23 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     compensation_enabled = compensation_config.get("enabled", False)
     multi_config = getattr(args, "multi_scale_compensation", {"enabled": False})
     multi_enabled = multi_config.get("enabled", False)
-    if sum(bool(value) for value in (kd_enabled, feature_kd_enabled, compensation_enabled, multi_enabled)) > 1:
-        raise ValueError("Output KD, feature KD, B4c, and B5 compensation are mutually exclusive")
-    if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled) and teacher is None:
+    cross_config = getattr(args, "cross_scale_compensation", {"enabled": False})
+    cross_enabled = cross_config.get("enabled", False)
+    cross_segmentation_only = cross_enabled and cross_config.get(
+        "mode", "residual_distillation"
+    ) == "segmentation_only"
+    if sum(bool(value) for value in (
+        kd_enabled, feature_kd_enabled, compensation_enabled, multi_enabled, cross_enabled
+    )) > 1:
+        raise ValueError("Output KD, feature KD, B4c, B5, and cross-scale compensation are mutually exclusive")
+    teacher_required = (
+        kd_enabled
+        or feature_kd_enabled
+        or compensation_enabled
+        or multi_enabled
+        or (cross_enabled and not cross_segmentation_only)
+    )
+    if teacher_required and teacher is None:
         raise ValueError("Knowledge distillation is enabled but no teacher was provided")
     teacher_parameter_versions = (
         [parameter._version for parameter in teacher.parameters()] if teacher is not None else []
@@ -161,14 +179,14 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         # selection then asks MetaTensor to decollate advanced-index metadata,
         # which can fail. Transforms are complete here and KD does not consume
         # spatial metadata, so unwrap only the KD path; legacy runs are untouched.
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled) and isinstance(x_full, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled) and isinstance(x_full, MetaTensor):
             x_full = x_full.as_tensor()
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled) and isinstance(target, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled) and isinstance(target, MetaTensor):
             target = target.as_tensor()
         data, batch_mask_counts, sample_masks = apply_random_modality_mask(
             x_full, getattr(args, "missing_modality", {"enabled": False}), return_mask=True
         )
-        if feature_kd_enabled or compensation_enabled or multi_enabled:
+        if feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled:
             # B4b/B4c explicitly derive both views from this one post-transform
             # tensor: clone for the student, then mask only that clone.
             data = x_full.clone()
@@ -181,7 +199,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         with autocast(enabled=args.amp):
             kd_active = sample_masks.eq(sample_masks.new_tensor([1, 0, 1, 1])).all(dim=1)
             compensation_state = None
-            if (compensation_enabled or multi_enabled) and kd_active.any():
+            if (compensation_enabled or multi_enabled or cross_enabled) and kd_active.any():
                 logits, compensation_state = model(
                     data, modality_mask=sample_masks, return_compensation=True
                 )
@@ -205,6 +223,8 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             scale_weighted_contributions = {
                 scale: logits.new_zeros(()) for scale in ("24", "48", "96")
             }
+            zero_losses = {scale: logits.new_zeros(()) for scale in ("24", "48", "96")}
+            relative_reductions = {scale: logits.new_zeros(()) for scale in ("24", "48", "96")}
             kd_region_losses = {name: logits.new_zeros(()) for name in ("et", "tc", "wt")}
             if kd_enabled and kd_active.any():
                 kd_indices = torch.nonzero(kd_active, as_tuple=False).flatten()
@@ -358,12 +378,99 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                 loss = segmentation_loss + weighted_delta_loss
                 student_feature_shape = student_shapes
                 teacher_feature_shape = teacher_shapes
+            elif cross_segmentation_only and kd_active.any():
+                if torch.count_nonzero(data[kd_active, 1]).item() != 0:
+                    raise RuntimeError("Missing-T1c student input is not exactly zero")
+                if compensation_state is None:
+                    raise RuntimeError("Cross-scale compensation state was not returned")
+                # Keep the frozen decoder in the graph: loss remains exactly
+                # L_seg while gradients flow back into the compensator.
+                kd_batches += 1
+            elif cross_enabled and kd_active.any():
+                kd_indices = torch.nonzero(kd_active, as_tuple=False).flatten()
+                student_input = _select_active_samples(data, kd_indices)
+                teacher_input = _select_active_samples(x_full, kd_indices)
+                if torch.count_nonzero(student_input[:, 1]).item() != 0:
+                    raise RuntimeError("Missing-T1c student input is not exactly zero")
+                if teacher_input.shape != student_input.shape or not all(
+                    torch.equal(student_input[:, channel], teacher_input[:, channel])
+                    for channel in (0, 2, 3)
+                ):
+                    raise RuntimeError(
+                        "Student and teacher must share one augmented crop and differ only by zeroed T1c"
+                    )
+                if compensation_state is None:
+                    raise RuntimeError("Cross-scale compensation state was not returned")
+                with torch.no_grad():
+                    _teacher_logits, teacher_features = forward_with_high_resolution_features(
+                        teacher, teacher_input
+                    )
+                del _teacher_logits
+                teacher_calls += 1
+                kd_batches += 1
+                if teacher.training or any(value.requires_grad for value in teacher_features.values()):
+                    raise RuntimeError("Cross-scale teacher must be frozen and remain in eval mode")
+                student_shapes = {}
+                teacher_shapes = {}
+                weights = cross_config["residual_weights"]
+                for scale in ("24", "48", "96"):
+                    student_feature = _select_active_samples(
+                        compensation_state["student_features"][scale], kd_indices
+                    )
+                    delta_pred = _select_active_samples(
+                        compensation_state["delta_preds"][scale], kd_indices
+                    )
+                    compensated = _select_active_samples(
+                        compensation_state["compensated_features"][scale], kd_indices
+                    )
+                    teacher_feature = teacher_features[scale]
+                    if student_feature.requires_grad:
+                        raise RuntimeError(f"Frozen student scale {scale} unexpectedly requires gradients")
+                    if not compensated.requires_grad:
+                        raise RuntimeError(f"Compensated scale {scale} must retain gradients")
+                    if compensation_state["compensated_features"][scale] is not compensation_state["decoder_skips"][scale]:
+                        raise RuntimeError(f"Cross-scale {scale} compensated skip was not used")
+                    scale_loss, delta_target = residual_prediction_loss(
+                        delta_pred, teacher_feature, student_feature
+                    )
+                    weight = float(weights.get(int(scale), weights.get(scale)))
+                    scale_delta_losses[scale] = scale_loss
+                    scale_weighted_contributions[scale] = weight * scale_loss
+                    with torch.no_grad():
+                        zero_loss = torch.mean(torch.abs(teacher_feature - student_feature))
+                        zero_losses[scale] = zero_loss
+                        relative_reductions[scale] = 1.0 - scale_loss.detach() / (zero_loss + 1e-8)
+                    student_shapes[scale] = tuple(student_feature.shape)
+                    teacher_shapes[scale] = tuple(teacher_feature.shape)
+                    del teacher_features[scale]
+                delta_loss = sum(scale_weighted_contributions.values())
+                weighted_delta_loss = float(cross_config["lambda_delta"]) * delta_loss
+                loss = segmentation_loss + weighted_delta_loss
+                student_feature_shape = student_shapes
+                teacher_feature_shape = teacher_shapes
         if args.amp:
             scaler.scale(loss).backward()
+        else:
+            loss.backward()
+        if cross_segmentation_only and kd_active.any():
+            unwrapped = model.module if hasattr(model, "module") else model
+            compensator_ids = {
+                id(parameter) for parameter in unwrapped.cross_scale_compensator.parameters()
+            }
+            if any(
+                parameter.grad is not None and id(parameter) not in compensator_ids
+                for parameter in model.parameters()
+            ):
+                raise RuntimeError("Frozen B1 parameters received gradients")
+            if any(
+                parameter.grad is not None and torch.count_nonzero(parameter.grad).item() > 0
+                for parameter in unwrapped.cross_scale_compensator.parameters()
+            ):
+                compensator_gradient_batches += 1
+        if args.amp:
             scaler.step(optimizer)
             scaler.update()
         else:
-            loss.backward()
             optimizer.step()
         if args.distributed:
             loss_list = distributed_all_gather([loss], out_numpy=True, is_valid=idx < loader.sampler.valid_length)
@@ -383,13 +490,26 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             active_samples = int(kd_active.sum().item())
             run_feature_kd_loss.update(feat_loss.item(), n=active_samples)
             run_weighted_feature_kd_loss.update(weighted_feat_loss.item(), n=active_samples)
-        if (compensation_enabled or multi_enabled) and kd_active.any():
+        if (
+            compensation_enabled
+            or multi_enabled
+            or (cross_enabled and not cross_segmentation_only)
+        ) and kd_active.any():
             active_samples = int(kd_active.sum().item())
             run_delta_loss.update(delta_loss.item(), n=active_samples)
             run_weighted_delta_loss.update(weighted_delta_loss.item(), n=active_samples)
-            if multi_enabled:
+            if multi_enabled or cross_enabled:
                 for scale, value in scale_delta_losses.items():
                     run_scale_delta_losses[scale].update(value.item(), n=active_samples)
+                    run_scale_weighted_losses[scale].update(
+                        scale_weighted_contributions[scale].item(), n=active_samples
+                    )
+            if cross_enabled and not cross_segmentation_only:
+                for scale in ("24", "48", "96"):
+                    run_zero_losses[scale].update(zero_losses[scale].item(), n=active_samples)
+                    run_relative_reductions[scale].update(
+                        relative_reductions[scale].item(), n=active_samples
+                    )
         if args.rank == 0:
             if getattr(args, "finetune", {}).get("enabled", False):
                 fields = [
@@ -438,6 +558,41 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                             "lambda_delta*L_delta: {:.4f}".format(weighted_delta_loss.item()),
                         ]
                     )
+                if cross_enabled:
+                    fields.append("cross_scale_active: {}".format(bool(kd_active.any())))
+                    if cross_segmentation_only:
+                        fields.append(
+                            "trainable_parameters: {}".format(
+                                sum(p.numel() for p in model.parameters() if p.requires_grad)
+                            )
+                        )
+                    else:
+                        fields.extend(
+                            [
+                            *[
+                                "L{}: {:.4f}".format(scale, scale_delta_losses[scale].item())
+                                for scale in ("24", "48", "96")
+                            ],
+                            *[
+                                "weighted_L{}: {:.4f}".format(
+                                    scale, scale_weighted_contributions[scale].item()
+                                )
+                                for scale in ("24", "48", "96")
+                            ],
+                            "L_delta: {:.4f}".format(delta_loss.item()),
+                            "0.1*L_delta: {:.4f}".format(weighted_delta_loss.item()),
+                            *[
+                                "Lzero{}: {:.4f}".format(scale, zero_losses[scale].item())
+                                for scale in ("24", "48", "96")
+                            ],
+                            *[
+                                "relative_reduction{}: {:.4f}".format(
+                                    scale, relative_reductions[scale].item()
+                                )
+                                for scale in ("24", "48", "96")
+                            ],
+                            ]
+                        )
                 fields.extend(
                     [
                         "total_loss: {:.4f}".format(loss.item()),
@@ -472,6 +627,25 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         for scale in ("24", "48", "96"):
             print("  L{}={:.6f}".format(scale, run_scale_delta_losses[scale].avg))
         print("  L_delta={:.6f}".format(run_delta_loss.avg))
+    if cross_enabled and args.rank == 0:
+        print("Frozen cross-scale no-T1c epoch means:")
+        print("  segmentation_loss={:.6f}".format(run_seg_loss.avg))
+        if not cross_segmentation_only:
+            for scale in ("24", "48", "96"):
+                print(
+                    "  L{}={:.6f} weighted={:.6f} Lzero{}={:.6f} relative_reduction{}={:.6f}".format(
+                        scale,
+                        run_scale_delta_losses[scale].avg,
+                        run_scale_weighted_losses[scale].avg,
+                        scale,
+                        run_zero_losses[scale].avg,
+                        scale,
+                        run_relative_reductions[scale].avg,
+                    )
+                )
+            print("  L_delta={:.6f}".format(run_delta_loss.avg))
+            print("  0.1*L_delta={:.6f}".format(run_weighted_delta_loss.avg))
+        print("  total_loss={:.6f} lr={:.8g}".format(run_loss.avg, optimizer.param_groups[0]["lr"]))
     if teacher is not None:
         if any(parameter.requires_grad or parameter.grad is not None for parameter in teacher.parameters()):
             raise RuntimeError("Frozen KD teacher acquired gradients")
@@ -479,6 +653,8 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             raise RuntimeError("Frozen KD teacher parameters changed during training")
         if teacher_calls != kd_batches:
             raise RuntimeError("Teacher call accounting is inconsistent")
+    if cross_segmentation_only and kd_batches > 0 and compensator_gradient_batches == 0:
+        raise RuntimeError("Segmentation loss produced no compensator gradients during the epoch")
     args._last_train_metrics = {
         "segmentation_loss": float(run_seg_loss.avg),
         "kd_loss": float(run_kd_loss.avg),
@@ -495,13 +671,46 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         "teacher_calls": int(teacher_calls),
         "feature_compensation_active": bool(compensation_enabled and kd_batches > 0),
         "multi_scale_compensation_active": bool(multi_enabled and kd_batches > 0),
+        "cross_scale_compensation_active": bool(cross_enabled and kd_batches > 0),
+        "training_condition": "no_t1c" if cross_segmentation_only else None,
+        "trainable_parameter_count": sum(
+            parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+        ),
+        "compensator_gradient_batches": int(compensator_gradient_batches),
         "L24": float(run_scale_delta_losses["24"].avg),
         "L48": float(run_scale_delta_losses["48"].avg),
         "L96": float(run_scale_delta_losses["96"].avg),
+        "weighted_L24": float(run_scale_weighted_losses["24"].avg),
+        "weighted_L48": float(run_scale_weighted_losses["48"].avg),
+        "weighted_L96": float(run_scale_weighted_losses["96"].avg),
+        "Lzero24": float(run_zero_losses["24"].avg),
+        "Lzero48": float(run_zero_losses["48"].avg),
+        "Lzero96": float(run_zero_losses["96"].avg),
+        "relative_reduction24": float(run_relative_reductions["24"].avg),
+        "relative_reduction48": float(run_relative_reductions["48"].avg),
+        "relative_reduction96": float(run_relative_reductions["96"].avg),
         "student_feature_shape": student_feature_shape,
         "teacher_feature_shape": teacher_feature_shape,
         "mask_counts": dict(mask_counts),
     }
+    if cross_segmentation_only:
+        for name in (
+            "delta_loss",
+            "weighted_delta_loss",
+            "L24",
+            "L48",
+            "L96",
+            "weighted_L24",
+            "weighted_L48",
+            "weighted_L96",
+            "Lzero24",
+            "Lzero48",
+            "Lzero96",
+            "relative_reduction24",
+            "relative_reduction48",
+            "relative_reduction96",
+        ):
+            args._last_train_metrics.pop(name)
     return run_loss.avg
 
 
@@ -806,6 +1015,43 @@ def run_training(
                     "training/b5_weighted_delta_loss", metrics.get("weighted_delta_loss", 0.0), epoch
                 )
                 writer.add_scalar("training/b5_active_batches", metrics.get("kd_batches", 0), epoch)
+            if getattr(args, "cross_scale_compensation", {}).get("enabled", False):
+                cross_mode = getattr(args, "cross_scale_compensation", {}).get(
+                    "mode", "residual_distillation"
+                )
+                if cross_mode != "segmentation_only":
+                    for scale in ("24", "48", "96"):
+                        writer.add_scalar(f"training/cross_scale_L{scale}", metrics.get(f"L{scale}", 0.0), epoch)
+                        writer.add_scalar(
+                            f"training/cross_scale_weighted_L{scale}",
+                            metrics.get(f"weighted_L{scale}", 0.0),
+                            epoch,
+                        )
+                        writer.add_scalar(
+                            f"training/cross_scale_Lzero{scale}", metrics.get(f"Lzero{scale}", 0.0), epoch
+                        )
+                        writer.add_scalar(
+                            f"training/cross_scale_relative_reduction{scale}",
+                            metrics.get(f"relative_reduction{scale}", 0.0),
+                            epoch,
+                        )
+                    writer.add_scalar("training/cross_scale_L_delta", metrics.get("delta_loss", 0.0), epoch)
+                    writer.add_scalar(
+                        "training/cross_scale_weighted_delta_loss",
+                        metrics.get("weighted_delta_loss", 0.0),
+                        epoch,
+                    )
+                else:
+                    writer.add_scalar(
+                        "training/cross_scale_compensation_active",
+                        float(metrics.get("cross_scale_compensation_active", False)),
+                        epoch,
+                    )
+                    writer.add_scalar(
+                        "training/trainable_parameter_count",
+                        metrics.get("trainable_parameter_count", 0),
+                        epoch,
+                    )
             for name, count in metrics.get("mask_counts", {}).items():
                 writer.add_scalar(f"training/modality_count/{name}", count, epoch)
         b_new_best = False
@@ -864,15 +1110,24 @@ def run_training(
                 _log_validation_summary(epoch, validation_results, args)
                 val_avg_acc = np.mean(val_acc)
                 if val_avg_acc > val_acc_max:
-                    print("new best ({:.6f} --> {:.6f}). ".format(val_acc_max, val_avg_acc))
+                    cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
+                    label = "no-T1c" if cross_enabled else ""
+                    print("new best {} ({:.6f} --> {:.6f}). ".format(label, val_acc_max, val_avg_acc))
                     val_acc_max = val_avg_acc
                     best_epoch = epoch
                     b_new_best = True
                     if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
                         save_checkpoint(
-                            model, epoch, args, best_acc=val_acc_max, optimizer=optimizer, scheduler=scheduler
+                            model,
+                            epoch,
+                            args,
+                            filename="best_no_t1c.pt" if cross_enabled else "model.pt",
+                            best_acc=val_acc_max,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
                         )
-            if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
+            cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
+            if args.rank == 0 and args.logdir is not None and args.save_checkpoint and not cross_enabled:
                 save_checkpoint(model, epoch, args, best_acc=val_acc_max, filename="model_final.pt")
                 if b_new_best:
                     print("Copying to model.pt new best model!!!!")
@@ -881,6 +1136,10 @@ def run_training(
         if scheduler is not None:
             scheduler.step()
         if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
+            if getattr(args, "cross_scale_compensation", {}).get("enabled", False) and getattr(
+                args, "save_last", True
+            ):
+                save_checkpoint(model, epoch, args, best_acc=val_acc_max, filename="last.pt")
             save_training_checkpoint(
                 model=model,
                 optimizer=optimizer,
@@ -895,7 +1154,9 @@ def run_training(
     if getattr(args, "evaluate_modality_masks_after_training", False):
         if args.distributed:
             torch.distributed.barrier()
-        best_checkpoint_path = os.path.join(args.logdir, "model.pt")
+        cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
+        best_filename = "best_no_t1c.pt" if cross_enabled else "model.pt"
+        best_checkpoint_path = os.path.join(args.logdir, best_filename)
         if not os.path.isfile(best_checkpoint_path):
             raise FileNotFoundError(
                 "Post-training modality evaluation requires the best checkpoint at "
@@ -907,8 +1168,10 @@ def run_training(
         best_epoch = int(checkpoint.get("epoch", args.max_epochs - 1))
         if args.rank == 0:
             print(
-                "Loaded best full-modality checkpoint for post-training evaluation: "
-                f"epoch={best_epoch}, mean_dice={float(checkpoint.get('best_acc', val_acc_max)):.6f}"
+                "Loaded best {} checkpoint for post-training evaluation: ".format(
+                    "no-T1c" if cross_enabled else "full-modality"
+                )
+                + f"epoch={best_epoch}, mean_dice={float(checkpoint.get('best_acc', val_acc_max)):.6f}"
             )
         post_training_results = validate_modality_conditions(
             model,

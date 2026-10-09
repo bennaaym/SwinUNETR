@@ -2,6 +2,7 @@
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from monai.networks.blocks import PatchEmbed
 from monai.networks.nets import SwinUNETR
@@ -173,6 +174,143 @@ class MultiScaleFeatureCompensatedSwinUNETR(SwinUNETR):
             "delta_preds": {"24": delta_24, "48": delta_48, "96": delta_96},
             "compensated_features": {"24": enc2_used, "48": enc1_used, "96": enc0_used},
             "decoder_skips": {"24": enc2_used, "48": enc1_used, "96": enc0_used},
+        }
+
+
+class CrossScaleCompensationStage(nn.Module):
+    """Spatial feature extractor used at one level of the top-down hierarchy."""
+
+    def __init__(self, in_channels, hidden_channels=48):
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv3d(in_channels, hidden_channels, kernel_size=1, bias=False),
+            nn.InstanceNorm3d(hidden_channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(hidden_channels, hidden_channels, kernel_size=3, padding=1, bias=False),
+            nn.InstanceNorm3d(hidden_channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(hidden_channels, hidden_channels, kernel_size=3, padding=1, bias=False),
+            nn.InstanceNorm3d(hidden_channels, affine=True),
+            nn.GELU(),
+        )
+
+    def forward(self, feature):
+        return self.layers(feature)
+
+
+class CrossScaleSpatialCompensator(nn.Module):
+    """Hierarchical H24 -> H48 -> H96 residual predictor."""
+
+    def __init__(self, channels_24=96, channels_48=48, channels_96=48, hidden_channels=48):
+        super().__init__()
+        self.stage24 = CrossScaleCompensationStage(channels_24, hidden_channels)
+        self.stage48 = CrossScaleCompensationStage(hidden_channels + channels_48, hidden_channels)
+        self.stage96 = CrossScaleCompensationStage(hidden_channels + channels_96, hidden_channels)
+        self.head24 = nn.Conv3d(hidden_channels, channels_24, kernel_size=1, bias=True)
+        self.head48 = nn.Conv3d(hidden_channels, channels_48, kernel_size=1, bias=True)
+        self.head96 = nn.Conv3d(hidden_channels, channels_96, kernel_size=1, bias=True)
+        for head in (self.head24, self.head48, self.head96):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def forward(self, feature24, feature48, feature96):
+        hidden24 = self.stage24(feature24)
+        delta24 = self.head24(hidden24)
+        up24 = F.interpolate(hidden24, size=feature48.shape[2:], mode="trilinear", align_corners=False)
+        hidden48 = self.stage48(torch.cat((up24, feature48), dim=1))
+        delta48 = self.head48(hidden48)
+        del up24
+        up48 = F.interpolate(hidden48, size=feature96.shape[2:], mode="trilinear", align_corners=False)
+        hidden96 = self.stage96(torch.cat((up48, feature96), dim=1))
+        delta96 = self.head96(hidden96)
+        del up48
+        return {
+            "hidden_features": {"24": hidden24, "48": hidden48, "96": hidden96},
+            "delta_preds": {"24": delta24, "48": delta48, "96": delta96},
+        }
+
+
+class FrozenCrossScaleCompensatedSwinUNETR(SwinUNETR):
+    """Frozen B1 backbone with exact-no-T1c hierarchical spatial compensation."""
+
+    supports_modality_mask = True
+    allows_missing_compensation_weights = True
+    compensation_state_prefixes = ("cross_scale_compensator.",)
+
+    def __init__(self, *args, hidden_channels=48, **kwargs):
+        feature_size = kwargs.get("feature_size", 24)
+        super().__init__(*args, **kwargs)
+        self.cross_scale_compensator = CrossScaleSpatialCompensator(
+            channels_24=feature_size * 2,
+            channels_48=feature_size,
+            channels_96=feature_size,
+            hidden_channels=hidden_channels,
+        )
+
+    @staticmethod
+    def _active_mask(modality_mask, batch_size, device):
+        return FeatureCompensatedSwinUNETR._active_mask(modality_mask, batch_size, device)
+
+    def freeze_backbone(self):
+        """Freeze every original B1 tensor and leave only the new compensator trainable."""
+        self.requires_grad_(False)
+        self.cross_scale_compensator.requires_grad_(True)
+
+    def train(self, mode=True):
+        """Keep the frozen B1 network in eval mode while training the new branch."""
+        super().train(False)
+        self.cross_scale_compensator.train(mode)
+        return self
+
+    def forward(self, x_in, modality_mask=None, return_compensation=False):
+        active = self._active_mask(modality_mask, x_in.shape[0], x_in.device)
+        if not active.any():
+            logits = super().forward(x_in)
+            return (logits, None) if return_compensation else logits
+
+        # Do not use no_grad here: segmentation gradients must traverse the
+        # frozen decoder back to the compensated skip tensors.
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+
+        active_indices = torch.nonzero(active, as_tuple=False).flatten()
+        selected = {
+            "24": enc2.index_select(0, active_indices),
+            "48": enc1.index_select(0, active_indices),
+            "96": enc0.index_select(0, active_indices),
+        }
+        predicted = self.cross_scale_compensator(selected["24"], selected["48"], selected["96"])
+        all_features = {"24": enc2, "48": enc1, "96": enc0}
+        compensated = {}
+        full_deltas = {}
+        for scale in ("24", "48", "96"):
+            delta = predicted["delta_preds"][scale]
+            if active_indices.numel() == x_in.shape[0]:
+                full_delta = delta
+            else:
+                full_delta = torch.zeros_like(all_features[scale]).index_copy(0, active_indices, delta)
+            full_deltas[scale] = full_delta
+            compensated[scale] = all_features[scale] + full_delta
+
+        dec3 = self.decoder5(dec4, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, compensated["24"])
+        dec0 = self.decoder2(dec1, compensated["48"])
+        out = self.decoder1(dec0, compensated["96"])
+        logits = self.out(out)
+        if not return_compensation:
+            return logits
+        return logits, {
+            "active_mask": active,
+            "student_features": all_features,
+            "delta_preds": full_deltas,
+            "compensated_features": compensated,
+            "decoder_skips": compensated,
+            "hidden_features": predicted["hidden_features"],
         }
 
 
@@ -385,7 +523,11 @@ class AdaptiveExpertSwinUNETR(SwinUNETR):
 
 
 def build_model(
-    args, use_checkpoint=None, feature_compensation=None, multi_scale_compensation=None
+    args,
+    use_checkpoint=None,
+    feature_compensation=None,
+    multi_scale_compensation=None,
+    cross_scale_compensation=None,
 ):
     """Build the configured architecture without changing the stock default."""
     architecture = getattr(args, "architecture", SWINUNETR)
@@ -404,8 +546,12 @@ def build_model(
     multi_enabled = multi_config.get("enabled", False)
     if multi_scale_compensation is not None:
         multi_enabled = multi_scale_compensation
-    if compensation_enabled and multi_enabled:
-        raise ValueError("B4c and B5 compensation cannot be enabled together")
+    cross_config = getattr(args, "cross_scale_compensation", {"enabled": False})
+    cross_enabled = cross_config.get("enabled", False)
+    if cross_scale_compensation is not None:
+        cross_enabled = cross_scale_compensation
+    if sum(bool(value) for value in (compensation_enabled, multi_enabled, cross_enabled)) > 1:
+        raise ValueError("B4c, B5, and frozen cross-scale compensation are mutually exclusive")
     if compensation_enabled:
         if architecture != SWINUNETR:
             raise ValueError("Feature compensation requires architecture='swinunetr'")
@@ -414,6 +560,10 @@ def build_model(
         if architecture != SWINUNETR:
             raise ValueError("B5 multi-scale compensation requires architecture='swinunetr'")
         model_class = MultiScaleFeatureCompensatedSwinUNETR
+    if cross_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("Cross-scale compensation requires architecture='swinunetr'")
+        model_class = FrozenCrossScaleCompensatedSwinUNETR
     model_kwargs = dict(
         img_size=(args.roi_x, args.roi_y, args.roi_z),
         in_channels=args.in_channels,
@@ -427,6 +577,8 @@ def build_model(
         model_kwargs["zero_init_output"] = compensation_config.get("zero_init_output", True)
     if multi_enabled:
         model_kwargs["zero_init_output"] = multi_config.get("zero_init_output", True)
+    if cross_enabled:
+        model_kwargs["hidden_channels"] = cross_config.get("hidden_channels", 48)
     return model_class(**model_kwargs)
 
 

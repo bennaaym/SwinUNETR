@@ -366,18 +366,36 @@ def main_worker(gpu, args):
     feature_kd_config = getattr(args, "feature_kd", {"enabled": False})
     compensation_config = getattr(args, "feature_compensation", {"enabled": False})
     multi_config = getattr(args, "multi_scale_compensation", {"enabled": False})
+    cross_config = getattr(args, "cross_scale_compensation", {"enabled": False})
+    cross_segmentation_only = cross_config.get("enabled", False) and cross_config.get(
+        "mode", "residual_distillation"
+    ) == "segmentation_only"
+    if cross_config.get("enabled", False):
+        model.freeze_backbone()
     if kd_config.get("enabled", False):
         active_kd_config = kd_config
     elif feature_kd_config.get("enabled", False):
         active_kd_config = feature_kd_config
     elif compensation_config.get("enabled", False):
         active_kd_config = compensation_config
-    else:
+    elif multi_config.get("enabled", False):
         active_kd_config = multi_config
+    else:
+        active_kd_config = cross_config
     # The teacher is training-only. Eval-only B4c uses the saved student and
     # compensation weights and must not load or construct a teacher.
-    if active_kd_config.get("enabled", False) and not args.eval_only:
-        teacher = build_model(args, use_checkpoint=False, feature_compensation=False, multi_scale_compensation=False)
+    if (
+        active_kd_config.get("enabled", False)
+        and not cross_segmentation_only
+        and not args.eval_only
+    ):
+        teacher = build_model(
+            args,
+            use_checkpoint=False,
+            feature_compensation=False,
+            multi_scale_compensation=False,
+            cross_scale_compensation=False,
+        )
         load_model_weights(active_kd_config["teacher_checkpoint"], teacher, fold=args.fold, role="KD teacher")
         teacher.requires_grad_(False)
         teacher.eval()
@@ -388,7 +406,9 @@ def main_worker(gpu, args):
         teacher_parameters = sum(parameter.numel() for parameter in teacher.parameters())
         compensation_modules = [
             getattr(model, name)
-            for name in ("feature_compensation", "comp_24", "comp_48", "comp_96")
+            for name in (
+                "feature_compensation", "comp_24", "comp_48", "comp_96", "cross_scale_compensator"
+            )
             if hasattr(model, name)
         ]
         compensation_parameters = sum(
@@ -450,6 +470,68 @@ def main_worker(gpu, args):
                 raise RuntimeError(f"Unexpected B5 compensation parameter count: {compensation_parameters}")
             print("Total model/trainable parameters:", student_parameters)
             print("Teacher is training-only; output/logit and direct feature KD are disabled")
+        if cross_config.get("enabled", False):
+            compensator = model.cross_scale_compensator
+            total_parameters = sum(parameter.numel() for parameter in model.parameters())
+            trainable_parameters = sum(
+                parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+            )
+            frozen_student_parameters = total_parameters - trainable_parameters
+            component_counts = {
+                "24^3 stage": sum(p.numel() for p in compensator.stage24.parameters()),
+                "48^3 stage": sum(p.numel() for p in compensator.stage48.parameters()),
+                "96^3 stage": sum(p.numel() for p in compensator.stage96.parameters()),
+                "head24": sum(p.numel() for p in compensator.head24.parameters()),
+                "head48": sum(p.numel() for p in compensator.head48.parameters()),
+                "head96": sum(p.numel() for p in compensator.head96.parameters()),
+            }
+            trainable_ids = {id(parameter) for parameter in compensator.parameters()}
+            if any(
+                parameter.requires_grad != (id(parameter) in trainable_ids)
+                for parameter in model.parameters()
+            ):
+                raise RuntimeError("Every trainable parameter must belong to the cross-scale compensator")
+            print("Frozen cross-scale spatial compensation enabled (exact no-T1c only)")
+            print("Total model parameters:", total_parameters)
+            print("Frozen student parameters:", frozen_student_parameters)
+            print("Trainable compensator parameters:", trainable_parameters)
+            for name, count in component_counts.items():
+                print(f"  {name} parameters: {count}")
+            print("Total compensation parameter count:", sum(component_counts.values()))
+            print("Hierarchy: H24 -> H48 -> H96")
+            print("Teacher is fully frozen and training-only")
+
+    if cross_segmentation_only:
+        compensator = model.cross_scale_compensator
+        total_parameters = sum(parameter.numel() for parameter in model.parameters())
+        trainable_parameters = sum(
+            parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+        )
+        frozen_student_parameters = total_parameters - trainable_parameters
+        component_counts = {
+            "24^3 stage": sum(p.numel() for p in compensator.stage24.parameters()),
+            "48^3 stage": sum(p.numel() for p in compensator.stage48.parameters()),
+            "96^3 stage": sum(p.numel() for p in compensator.stage96.parameters()),
+            "head24": sum(p.numel() for p in compensator.head24.parameters()),
+            "head48": sum(p.numel() for p in compensator.head48.parameters()),
+            "head96": sum(p.numel() for p in compensator.head96.parameters()),
+        }
+        trainable_ids = {id(parameter) for parameter in compensator.parameters()}
+        if any(
+            parameter.requires_grad != (id(parameter) in trainable_ids)
+            for parameter in model.parameters()
+        ):
+            raise RuntimeError("Every trainable parameter must belong to the cross-scale compensator")
+        print("Segmentation-only cross-scale compensation enabled (exact no-T1c only)")
+        print("Total model parameters:", total_parameters)
+        print("Frozen B1 parameters:", frozen_student_parameters)
+        print("Trainable compensator parameters:", trainable_parameters)
+        for name, count in component_counts.items():
+            print(f"  {name} parameters: {count}")
+        print("Total compensator parameter count:", sum(component_counts.values()))
+        print("Hierarchy: H24 -> H48 -> H96")
+        print("Teacher: disabled (not instantiated)")
+        print("Objective: segmentation loss only")
 
     if args.distributed:
         torch.cuda.set_device(args.gpu)
@@ -463,15 +545,21 @@ def main_worker(gpu, args):
             find_unused_parameters=(
                 getattr(args, "feature_compensation", {}).get("enabled", False)
                 or getattr(args, "multi_scale_compensation", {}).get("enabled", False)
+                or getattr(args, "cross_scale_compensation", {}).get("enabled", False)
             ),
         )
+    optimized_parameters = (
+        [parameter for parameter in model.parameters() if parameter.requires_grad]
+        if cross_config.get("enabled", False)
+        else model.parameters()
+    )
     if args.optim_name == "adam":
-        optimizer = torch.optim.Adam(model.parameters(), lr=args.optim_lr, weight_decay=args.reg_weight)
+        optimizer = torch.optim.Adam(optimized_parameters, lr=args.optim_lr, weight_decay=args.reg_weight)
     elif args.optim_name == "adamw":
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.optim_lr, weight_decay=args.reg_weight)
+        optimizer = torch.optim.AdamW(optimized_parameters, lr=args.optim_lr, weight_decay=args.reg_weight)
     elif args.optim_name == "sgd":
         optimizer = torch.optim.SGD(
-            model.parameters(), lr=args.optim_lr, momentum=args.momentum, nesterov=True, weight_decay=args.reg_weight
+            optimized_parameters, lr=args.optim_lr, momentum=args.momentum, nesterov=True, weight_decay=args.reg_weight
         )
     else:
         raise ValueError("Unsupported Optimization Procedure: " + str(args.optim_name))
@@ -479,6 +567,15 @@ def main_worker(gpu, args):
         optimized_ids = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
         if any(id(parameter) in optimized_ids for parameter in teacher.parameters()):
             raise RuntimeError("KD teacher parameters must not be included in the optimizer")
+    if cross_config.get("enabled", False):
+        optimized_ids = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+        expected_ids = {
+            id(parameter)
+            for parameter in (model.module if hasattr(model, "module") else model)
+            .cross_scale_compensator.parameters()
+        }
+        if optimized_ids != expected_ids:
+            raise RuntimeError("Optimizer must contain only cross-scale compensator parameters")
 
     if args.lrschedule == "warmup_cosine":
         scheduler = LinearWarmupCosineAnnealingLR(

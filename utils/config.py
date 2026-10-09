@@ -50,7 +50,11 @@ _SECTION_ARGUMENTS = {
         "sw_batch_size": "sw_batch_size",
         "infer_overlap": "infer_overlap",
     },
-    "checkpoint": {"save_checkpoint": "save_checkpoint"},
+    "checkpoint": {
+        "save_checkpoint": "save_checkpoint",
+        "save_best_no_t1c": "save_best_no_t1c",
+        "save_last": "save_last",
+    },
 }
 
 _FINETUNE_KEYS = {"enabled", "checkpoint"}
@@ -81,6 +85,18 @@ _MULTI_SCALE_COMPENSATION_KEYS = {
     "lambda_delta",
     "delta_loss",
     "zero_init_output",
+}
+_CROSS_SCALE_COMPENSATION_KEYS = {
+    "enabled",
+    "mode",
+    "teacher_checkpoint",
+    "apply_only_when_missing",
+    "hidden_channels",
+    "levels",
+    "residual_weights",
+    "lambda_delta",
+    "delta_loss",
+    "train_only_compensator",
 }
 _B5_SCALES = {
     "scale_24": {"enabled": True, "channels": 96, "weight": 0.40},
@@ -244,6 +260,18 @@ def validate_experiment_config(config):
         if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or tolerance < 0:
             raise ValueError("learned_comp_tolerance must be a non-negative number")
 
+    cross_compensation = config.get("cross_scale_compensation", {})
+    if not isinstance(cross_compensation, dict):
+        raise ValueError("cross_scale_compensation must be a mapping")
+    unknown = set(cross_compensation) - _CROSS_SCALE_COMPENSATION_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown key(s) in cross_scale_compensation: {', '.join(sorted(unknown))}"
+        )
+    cross_enabled = cross_compensation.get("enabled", False)
+    if not isinstance(cross_enabled, bool):
+        raise ValueError("cross_scale_compensation.enabled must be true or false")
+
     missing = config.get("missing_modality", {})
     if not isinstance(missing, dict):
         raise ValueError("missing_modality must be a mapping")
@@ -311,8 +339,11 @@ def validate_experiment_config(config):
         if len(names) != len(set(names)):
             raise ValueError("training mask names must be unique")
         configured_masks = {mask["name"]: mask["values"] for mask in masks}
-        if configured_masks != EXPECTED_B1_MASKS:
-            raise ValueError(f"B1 training masks must be exactly {EXPECTED_B1_MASKS}")
+        expected_training_masks = (
+            {"no_t1c": EXPECTED_B1_MASKS["no_t1c"]} if cross_enabled else EXPECTED_B1_MASKS
+        )
+        if configured_masks != expected_training_masks:
+            raise ValueError(f"Training masks must be exactly {expected_training_masks}")
         if not math.isclose(sum(probabilities), 1.0, rel_tol=0.0, abs_tol=1e-6):
             raise ValueError(
                 "training mask probabilities must sum to 1.0; "
@@ -446,6 +477,50 @@ def validate_experiment_config(config):
             raise ValueError("B5 multi_scale_compensation.delta_loss must be 'l1'")
         if not isinstance(multi_compensation.get("zero_init_output", True), bool):
             raise ValueError("multi_scale_compensation.zero_init_output must be true or false")
+
+    if cross_enabled:
+        if not finetune_enabled:
+            raise ValueError("Cross-scale compensation requires finetune.enabled = true")
+        if architecture != "swinunetr":
+            raise ValueError("Cross-scale compensation requires model.architecture = 'swinunetr'")
+        if any((kd_enabled, output_kd_enabled, feature_kd_enabled, compensation_enabled, multi_enabled)):
+            raise ValueError("Cross-scale compensation must be the only KD/compensation mode")
+        cross_mode = cross_compensation.get("mode", "residual_distillation")
+        if cross_mode not in ("residual_distillation", "segmentation_only"):
+            raise ValueError(
+                "cross_scale_compensation.mode must be 'residual_distillation' or "
+                "'segmentation_only'"
+            )
+        if cross_mode == "residual_distillation" and not cross_compensation.get("teacher_checkpoint"):
+            raise ValueError("cross_scale_compensation.teacher_checkpoint is required")
+        if cross_mode == "segmentation_only":
+            forbidden = {
+                "teacher_checkpoint", "residual_weights", "lambda_delta", "delta_loss"
+            }.intersection(cross_compensation)
+            if forbidden:
+                raise ValueError(
+                    "Segmentation-only cross-scale compensation must not configure: "
+                    + ", ".join(sorted(forbidden))
+                )
+        if cross_compensation.get("apply_only_when_missing", "t1c") != "t1c":
+            raise ValueError("Cross-scale compensation applies only when t1c is missing")
+        if cross_compensation.get("hidden_channels", 48) != 48:
+            raise ValueError("cross_scale_compensation.hidden_channels must be 48")
+        if cross_compensation.get("levels", [24, 48, 96]) != [24, 48, 96]:
+            raise ValueError("cross_scale_compensation.levels must be [24, 48, 96]")
+        if cross_mode == "residual_distillation":
+            if cross_compensation.get("residual_weights", {24: 0.40, 48: 0.26, 96: 1.0}) != {
+                24: 0.40, 48: 0.26, 96: 1.0
+            }:
+                raise ValueError("Cross-scale residual weights must be 24=0.40, 48=0.26, 96=1.00")
+            if cross_compensation.get("delta_loss", "l1") != "l1":
+                raise ValueError("Cross-scale delta_loss must be 'l1'")
+        if cross_compensation.get("train_only_compensator", True) is not True:
+            raise ValueError("Cross-scale training must optimize only the compensator")
+        if cross_mode == "residual_distillation":
+            lambda_delta = cross_compensation.get("lambda_delta", 0.1)
+            if isinstance(lambda_delta, bool) or not isinstance(lambda_delta, (int, float)) or lambda_delta < 0:
+                raise ValueError("cross_scale_compensation.lambda_delta must be non-negative")
     if oracle_enabled:
         if architecture != "swinunetr":
             raise ValueError("Oracle evaluation requires model.architecture = 'swinunetr'")
@@ -484,7 +559,10 @@ def validate_experiment_config(config):
         if architecture != "swinunetr":
             raise ValueError("B4 fine-tuning requires model.architecture = 'swinunetr'")
         actual = {mask["name"]: float(mask["probability"]) for mask in missing["training_masks"]}
-        if actual != _B1_WEIGHTED_PROBABILITIES:
+        if cross_enabled:
+            if actual != {"no_t1c": 1.0}:
+                raise ValueError("Cross-scale compensation training must be 100% no_t1c")
+        elif actual != _B1_WEIGHTED_PROBABILITIES:
             raise ValueError(f"B4 requires the exact B1-weighted probabilities {_B1_WEIGHTED_PROBABILITIES}")
 
     validation = config.get("validation", {})
@@ -515,10 +593,16 @@ def validate_experiment_config(config):
         selection = checkpoint.get("selection_condition", "all")
         if selection not in masks:
             raise ValueError(f"checkpoint.selection_condition '{selection}' is not a validation mask")
-        if masks[selection] != [1, 1, 1, 1]:
-            raise ValueError("checkpoint selection condition must use all four modalities")
+        expected_selection = "no_t1c" if cross_enabled else "all"
+        if selection != expected_selection:
+            raise ValueError(f"checkpoint selection condition must be '{expected_selection}'")
         if checkpoint.get("selection_metric", "mean_dice") != "mean_dice":
             raise ValueError("checkpoint.selection_metric must be 'mean_dice'")
+        if cross_enabled:
+            if checkpoint.get("save_best_no_t1c", True) is not True:
+                raise ValueError("Cross-scale compensation must save best_no_t1c.pt")
+            if not isinstance(checkpoint.get("save_last", True), bool):
+                raise ValueError("checkpoint.save_last must be true or false")
         if training_validation_mask != selection:
             raise ValueError("training validation mask and checkpoint selection condition must match")
         if evaluate_masks and not checkpoint.get("save_checkpoint", False):
@@ -543,6 +627,7 @@ def config_to_argparse_defaults(config):
         "output_kd",
         "feature_compensation",
         "multi_scale_compensation",
+        "cross_scale_compensation",
         "oracle_evaluation",
         "eval_only",
     }
@@ -642,6 +727,25 @@ def config_to_argparse_defaults(config):
             "zero_init_output": True,
             **config["multi_scale_compensation"],
         }
+    if "cross_scale_compensation" in config:
+        cross_values = config["cross_scale_compensation"]
+        cross_defaults = {
+            "enabled": False,
+            "mode": "residual_distillation",
+            "apply_only_when_missing": "t1c",
+            "hidden_channels": 48,
+            "levels": [24, 48, 96],
+            "train_only_compensator": True,
+        }
+        if cross_values.get("mode", "residual_distillation") != "segmentation_only":
+            cross_defaults.update(
+                {
+                    "residual_weights": {24: 0.40, 48: 0.26, 96: 1.0},
+                    "lambda_delta": 0.1,
+                    "delta_loss": "l1",
+                }
+            )
+        defaults["cross_scale_compensation"] = {**cross_defaults, **cross_values}
     return defaults
 
 
@@ -671,6 +775,7 @@ def log_experiment_config(args):
     feature_kd = getattr(args, "feature_kd", {"enabled": False})
     feature_compensation = getattr(args, "feature_compensation", {"enabled": False})
     multi_compensation = getattr(args, "multi_scale_compensation", {"enabled": False})
+    cross_compensation = getattr(args, "cross_scale_compensation", {"enabled": False})
     print("Fine-tuning initialization:", finetune.get("checkpoint") if finetune.get("enabled", False) else "disabled")
     print("Output knowledge distillation:", "enabled" if kd.get("enabled", False) else "disabled")
     if feature_kd.get("enabled", False):
@@ -682,4 +787,8 @@ def log_experiment_config(args):
     print(
         "B5 selective multi-scale compensation:",
         "enabled" if multi_compensation.get("enabled", False) else "disabled",
+    )
+    print(
+        "Frozen cross-scale T1c compensation:",
+        "enabled" if cross_compensation.get("enabled", False) else "disabled",
     )
