@@ -10,8 +10,10 @@
 # limitations under the License.
 
 import argparse
+import atexit
 import os
 import random
+import sys
 from functools import partial
 
 import numpy as np
@@ -45,6 +47,52 @@ from monai.losses import DiceLoss
 from monai.metrics import DiceMetric
 from monai.transforms import Activations, AsDiscrete, Compose
 from monai.utils.enums import MetricReduction
+
+
+class _TeeStream:
+    """Mirror a text stream to both the console and the run log."""
+
+    def __init__(self, console, log_file):
+        self.console = console
+        self.log_file = log_file
+
+    def write(self, text):
+        self.console.write(text)
+        self.log_file.write(text)
+        return len(text)
+
+    def flush(self):
+        self.console.flush()
+        self.log_file.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.console, name)
+
+
+def _enable_run_logging(args):
+    """Tee rank-zero stdout/stderr to ``<logdir>/training.log``."""
+    if args.rank != 0:
+        return None
+    os.makedirs(args.logdir, exist_ok=True)
+    path = os.path.join(args.logdir, "training.log")
+    append = args.resume is not None or args.eval_only
+    log_file = open(path, "a" if append else "w", encoding="utf-8", buffering=1)
+    original_stdout, original_stderr = sys.stdout, sys.stderr
+    sys.stdout = _TeeStream(original_stdout, log_file)
+    sys.stderr = _TeeStream(original_stderr, log_file)
+
+    def close_log():
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except (AttributeError, ValueError):
+                pass
+        if not log_file.closed:
+            log_file.close()
+
+    atexit.register(close_log)
+    print("Console logging:", path, "(append)" if append else "(new file)")
+    return path
 
 parser = argparse.ArgumentParser(description="Swin UNETR segmentation pipeline for BRATS Challenge")
 parser.add_argument("--config", default=None, type=str, help="YAML experiment configuration")
@@ -187,6 +235,7 @@ def main_worker(gpu, args):
         dist.init_process_group(
             backend=args.dist_backend, init_method=args.dist_url, world_size=args.world_size, rank=args.rank
         )
+    _enable_run_logging(args)
     if args.seed is not None:
         process_seed = args.seed + (args.rank if args.distributed else 0)
         random.seed(process_seed)
@@ -241,7 +290,7 @@ def main_worker(gpu, args):
         teacher_modes = set(oracle_config["modes"]) - {"no_comp", "learned_comp"}
         localization_enabled = oracle_config.get("localization", {}).get("enabled", False)
         if teacher_modes or localization_enabled:
-            teacher = build_model(args, use_checkpoint=False, feature_compensation=False)
+            teacher = build_model(args, use_checkpoint=False, feature_compensation=False, multi_scale_compensation=False)
             load_model_weights(
                 oracle_config["teacher_checkpoint"], teacher, fold=args.fold, role="B0 oracle teacher"
             )
@@ -316,16 +365,19 @@ def main_worker(gpu, args):
     kd_config = getattr(args, "knowledge_distillation", {"enabled": False})
     feature_kd_config = getattr(args, "feature_kd", {"enabled": False})
     compensation_config = getattr(args, "feature_compensation", {"enabled": False})
+    multi_config = getattr(args, "multi_scale_compensation", {"enabled": False})
     if kd_config.get("enabled", False):
         active_kd_config = kd_config
     elif feature_kd_config.get("enabled", False):
         active_kd_config = feature_kd_config
-    else:
+    elif compensation_config.get("enabled", False):
         active_kd_config = compensation_config
+    else:
+        active_kd_config = multi_config
     # The teacher is training-only. Eval-only B4c uses the saved student and
     # compensation weights and must not load or construct a teacher.
     if active_kd_config.get("enabled", False) and not args.eval_only:
-        teacher = build_model(args, use_checkpoint=False, feature_compensation=False)
+        teacher = build_model(args, use_checkpoint=False, feature_compensation=False, multi_scale_compensation=False)
         load_model_weights(active_kd_config["teacher_checkpoint"], teacher, fold=args.fold, role="KD teacher")
         teacher.requires_grad_(False)
         teacher.eval()
@@ -334,9 +386,13 @@ def main_worker(gpu, args):
             raise RuntimeError("KD teacher must be fully frozen")
         student_parameters = sum(parameter.numel() for parameter in model.parameters())
         teacher_parameters = sum(parameter.numel() for parameter in teacher.parameters())
+        compensation_modules = [
+            getattr(model, name)
+            for name in ("feature_compensation", "comp_24", "comp_48", "comp_96")
+            if hasattr(model, name)
+        ]
         compensation_parameters = sum(
-            parameter.numel()
-            for parameter in getattr(model, "feature_compensation", torch.nn.Module()).parameters()
+            parameter.numel() for module in compensation_modules for parameter in module.parameters()
         )
         if student_parameters - compensation_parameters != teacher_parameters:
             raise RuntimeError("Student backbone and B0 teacher architectures do not match")
@@ -376,6 +432,24 @@ def main_worker(gpu, args):
             print("B4b feature KD disabled")
             print("Compensation parameters:", compensation_parameters)
             print("Total model/trainable parameters:", student_parameters)
+        if multi_config.get("enabled", False):
+            scale_shapes = {
+                "24": (args.batch_size, args.feature_size * 2, args.roi_x // 4, args.roi_y // 4, args.roi_z // 4),
+                "48": (args.batch_size, args.feature_size, args.roi_x // 2, args.roi_y // 2, args.roi_z // 2),
+                "96": (args.batch_size, args.feature_size, args.roi_x, args.roi_y, args.roi_z),
+            }
+            print("B5 selective multi-scale compensation enabled (T1c only)")
+            for scale in ("24", "48", "96"):
+                module = getattr(model, f"comp_{scale}")
+                count = sum(parameter.numel() for parameter in module.parameters())
+                print(f"Scale {scale} feature shape: {scale_shapes[scale]}; parameters: {count}")
+            print("Scale weights: 24=0.40, 48=0.26, 96=1.00")
+            print("lambda_delta:", float(multi_config["lambda_delta"]))
+            print("Compensation parameters:", compensation_parameters)
+            if compensation_parameters != 28_224:
+                raise RuntimeError(f"Unexpected B5 compensation parameter count: {compensation_parameters}")
+            print("Total model/trainable parameters:", student_parameters)
+            print("Teacher is training-only; output/logit and direct feature KD are disabled")
 
     if args.distributed:
         torch.cuda.set_device(args.gpu)
@@ -386,7 +460,10 @@ def main_worker(gpu, args):
             model,
             device_ids=[args.gpu],
             output_device=args.gpu,
-            find_unused_parameters=getattr(args, "feature_compensation", {}).get("enabled", False),
+            find_unused_parameters=(
+                getattr(args, "feature_compensation", {}).get("enabled", False)
+                or getattr(args, "multi_scale_compensation", {}).get("enabled", False)
+            ),
         )
     if args.optim_name == "adam":
         optimizer = torch.optim.Adam(model.parameters(), lr=args.optim_lr, weight_decay=args.reg_weight)

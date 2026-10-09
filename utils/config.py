@@ -73,6 +73,20 @@ _FEATURE_COMPENSATION_KEYS = {
     "delta_loss",
     "zero_init_output",
 }
+_MULTI_SCALE_COMPENSATION_KEYS = {
+    "enabled",
+    "teacher_checkpoint",
+    "apply_only_when_missing",
+    "scales",
+    "lambda_delta",
+    "delta_loss",
+    "zero_init_output",
+}
+_B5_SCALES = {
+    "scale_24": {"enabled": True, "channels": 96, "weight": 0.40},
+    "scale_48": {"enabled": True, "channels": 48, "weight": 0.26},
+    "scale_96": {"enabled": True, "channels": 48, "weight": 1.00},
+}
 _ORACLE_MODES = {
     "no_comp",
     "learned_comp",
@@ -400,6 +414,38 @@ def validate_experiment_config(config):
             raise ValueError("B4c feature_compensation.delta_loss must be 'l1'")
         if not isinstance(feature_compensation.get("zero_init_output", True), bool):
             raise ValueError("feature_compensation.zero_init_output must be true or false")
+
+    multi_compensation = config.get("multi_scale_compensation", {})
+    if not isinstance(multi_compensation, dict):
+        raise ValueError("multi_scale_compensation must be a mapping")
+    unknown = set(multi_compensation) - _MULTI_SCALE_COMPENSATION_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown key(s) in multi_scale_compensation: {', '.join(sorted(unknown))}"
+        )
+    multi_enabled = multi_compensation.get("enabled", False)
+    if not isinstance(multi_enabled, bool):
+        raise ValueError("multi_scale_compensation.enabled must be true or false")
+    if multi_enabled:
+        if not finetune_enabled:
+            raise ValueError("B5 multi-scale compensation requires finetune.enabled = true")
+        if architecture != "swinunetr":
+            raise ValueError("B5 requires model.architecture = 'swinunetr'")
+        if compensation_enabled or kd_enabled or output_kd_enabled or feature_kd_enabled:
+            raise ValueError("B5 must not enable B4 compensation, output KD, or feature KD")
+        if not multi_compensation.get("teacher_checkpoint"):
+            raise ValueError("multi_scale_compensation.teacher_checkpoint is required")
+        if multi_compensation.get("apply_only_when_missing", "t1c") != "t1c":
+            raise ValueError("B5 compensation must apply only when t1c is missing")
+        if multi_compensation.get("scales") != _B5_SCALES:
+            raise ValueError(f"B5 scales must be exactly {_B5_SCALES}")
+        lambda_delta = multi_compensation.get("lambda_delta", 0.1)
+        if isinstance(lambda_delta, bool) or not isinstance(lambda_delta, (int, float)) or lambda_delta < 0:
+            raise ValueError("multi_scale_compensation.lambda_delta must be non-negative")
+        if multi_compensation.get("delta_loss", "l1") != "l1":
+            raise ValueError("B5 multi_scale_compensation.delta_loss must be 'l1'")
+        if not isinstance(multi_compensation.get("zero_init_output", True), bool):
+            raise ValueError("multi_scale_compensation.zero_init_output must be true or false")
     if oracle_enabled:
         if architecture != "swinunetr":
             raise ValueError("Oracle evaluation requires model.architecture = 'swinunetr'")
@@ -496,6 +542,7 @@ def config_to_argparse_defaults(config):
         "feature_kd",
         "output_kd",
         "feature_compensation",
+        "multi_scale_compensation",
         "oracle_evaluation",
         "eval_only",
     }
@@ -586,6 +633,15 @@ def config_to_argparse_defaults(config):
             "zero_init_output": True,
             **config["feature_compensation"],
         }
+    if "multi_scale_compensation" in config:
+        defaults["multi_scale_compensation"] = {
+            "enabled": False,
+            "apply_only_when_missing": "t1c",
+            "lambda_delta": 0.1,
+            "delta_loss": "l1",
+            "zero_init_output": True,
+            **config["multi_scale_compensation"],
+        }
     return defaults
 
 
@@ -614,6 +670,7 @@ def log_experiment_config(args):
     kd = getattr(args, "knowledge_distillation", {"enabled": False})
     feature_kd = getattr(args, "feature_kd", {"enabled": False})
     feature_compensation = getattr(args, "feature_compensation", {"enabled": False})
+    multi_compensation = getattr(args, "multi_scale_compensation", {"enabled": False})
     print("Fine-tuning initialization:", finetune.get("checkpoint") if finetune.get("enabled", False) else "disabled")
     print("Output knowledge distillation:", "enabled" if kd.get("enabled", False) else "disabled")
     if feature_kd.get("enabled", False):
@@ -621,4 +678,8 @@ def log_experiment_config(args):
     print(
         "B4c feature compensation:",
         "enabled" if feature_compensation.get("enabled", False) else "disabled",
+    )
+    print(
+        "B5 selective multi-scale compensation:",
+        "enabled" if multi_compensation.get("enabled", False) else "disabled",
     )

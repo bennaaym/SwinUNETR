@@ -112,6 +112,70 @@ class FeatureCompensatedSwinUNETR(SwinUNETR):
         }
 
 
+class MultiScaleFeatureCompensatedSwinUNETR(SwinUNETR):
+    """B5 student with T1c-only residual compensation on the 24/48/96 skips."""
+
+    supports_modality_mask = True
+    allows_missing_compensation_weights = True
+    compensation_state_prefixes = ("comp_24.", "comp_48.", "comp_96.")
+
+    def __init__(self, *args, zero_init_output=True, **kwargs):
+        feature_size = kwargs.get("feature_size", 24)
+        super().__init__(*args, **kwargs)
+        self.comp_24 = DeepFeatureCompensation(feature_size * 2, zero_init_output)
+        self.comp_48 = DeepFeatureCompensation(feature_size, zero_init_output)
+        self.comp_96 = DeepFeatureCompensation(feature_size, zero_init_output)
+
+    @staticmethod
+    def _active_mask(modality_mask, batch_size, device):
+        return FeatureCompensatedSwinUNETR._active_mask(modality_mask, batch_size, device)
+
+    @staticmethod
+    def _compensate(feature, module, active_indices):
+        if active_indices.numel() == feature.shape[0]:
+            active_delta = module(feature)
+            return feature + active_delta, active_delta
+        active_delta = module(feature.index_select(0, active_indices))
+        delta = torch.zeros_like(feature).index_copy(0, active_indices, active_delta)
+        return feature + delta, delta
+
+    def forward(self, x_in, modality_mask=None, return_compensation=False):
+        active = self._active_mask(modality_mask, x_in.shape[0], x_in.device)
+        if not active.any():
+            logits = super().forward(x_in)
+            if return_compensation:
+                return logits, None
+            return logits
+
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+
+        active_indices = torch.nonzero(active, as_tuple=False).flatten()
+        enc2_used, delta_24 = self._compensate(enc2, self.comp_24, active_indices)
+        enc1_used, delta_48 = self._compensate(enc1, self.comp_48, active_indices)
+        enc0_used, delta_96 = self._compensate(enc0, self.comp_96, active_indices)
+
+        dec3 = self.decoder5(dec4, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, enc2_used)
+        dec0 = self.decoder2(dec1, enc1_used)
+        out = self.decoder1(dec0, enc0_used)
+        logits = self.out(out)
+        if not return_compensation:
+            return logits
+        return logits, {
+            "active_mask": active,
+            "student_features": {"24": enc2, "48": enc1, "96": enc0},
+            "delta_preds": {"24": delta_24, "48": delta_48, "96": delta_96},
+            "compensated_features": {"24": enc2_used, "48": enc1_used, "96": enc0_used},
+            "decoder_skips": {"24": enc2_used, "48": enc1_used, "96": enc0_used},
+        }
+
+
 class ModalitySpecificPatchEmbed(nn.Module):
     """Four independent MONAI patch embeddings followed by fixed concatenation."""
 
@@ -320,7 +384,9 @@ class AdaptiveExpertSwinUNETR(SwinUNETR):
             patch_embed.set_modality_mask(None)
 
 
-def build_model(args, use_checkpoint=None, feature_compensation=None):
+def build_model(
+    args, use_checkpoint=None, feature_compensation=None, multi_scale_compensation=None
+):
     """Build the configured architecture without changing the stock default."""
     architecture = getattr(args, "architecture", SWINUNETR)
     model_class = {
@@ -334,10 +400,20 @@ def build_model(args, use_checkpoint=None, feature_compensation=None):
     compensation_enabled = compensation_config.get("enabled", False)
     if feature_compensation is not None:
         compensation_enabled = feature_compensation
+    multi_config = getattr(args, "multi_scale_compensation", {"enabled": False})
+    multi_enabled = multi_config.get("enabled", False)
+    if multi_scale_compensation is not None:
+        multi_enabled = multi_scale_compensation
+    if compensation_enabled and multi_enabled:
+        raise ValueError("B4c and B5 compensation cannot be enabled together")
     if compensation_enabled:
         if architecture != SWINUNETR:
             raise ValueError("Feature compensation requires architecture='swinunetr'")
         model_class = FeatureCompensatedSwinUNETR
+    if multi_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("B5 multi-scale compensation requires architecture='swinunetr'")
+        model_class = MultiScaleFeatureCompensatedSwinUNETR
     model_kwargs = dict(
         img_size=(args.roi_x, args.roi_y, args.roi_z),
         in_channels=args.in_channels,
@@ -349,6 +425,8 @@ def build_model(args, use_checkpoint=None, feature_compensation=None):
         model_kwargs["b3"] = getattr(args, "b3", None)
     if compensation_enabled:
         model_kwargs["zero_init_output"] = compensation_config.get("zero_init_output", True)
+    if multi_enabled:
+        model_kwargs["zero_init_output"] = multi_config.get("zero_init_output", True)
     return model_class(**model_kwargs)
 
 
@@ -386,3 +464,24 @@ def forward_with_deepest_feature(model, inputs, modality_mask=None):
     if len(captured) != 1:
         raise RuntimeError(f"Expected one encoder10 feature tensor, captured {len(captured)}")
     return logits, captured[0]
+
+
+def forward_with_high_resolution_features(model, inputs):
+    """Return logits plus encoder skip features at 24, 48, and 96 resolution."""
+    unwrapped = model.module if hasattr(model, "module") else model
+    modules = {"96": unwrapped.encoder1, "48": unwrapped.encoder2, "24": unwrapped.encoder3}
+    captured = {}
+    handles = [
+        module.register_forward_hook(
+            lambda _module, _inputs, output, scale=scale: captured.__setitem__(scale, output)
+        )
+        for scale, module in modules.items()
+    ]
+    try:
+        logits = model(inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+    if set(captured) != set(modules):
+        raise RuntimeError("Failed to capture all B5 teacher features")
+    return logits, captured

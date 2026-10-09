@@ -93,13 +93,12 @@ def load_model_weights(path, model, fold=None, role="model"):
         normalized[key] = value
     if getattr(model, "allows_missing_compensation_weights", False):
         incompatible = model.load_state_dict(normalized, strict=False)
-        expected_missing = {
-            name for name in model.state_dict() if name.startswith("feature_compensation.")
-        }
+        prefixes = getattr(model, "compensation_state_prefixes", ("feature_compensation.",))
+        expected_missing = {name for name in model.state_dict() if name.startswith(prefixes)}
         actual_missing = set(incompatible.missing_keys)
         if actual_missing not in (set(), expected_missing) or incompatible.unexpected_keys:
             raise RuntimeError(
-                "B4c base checkpoint mismatch: missing={} unexpected={}".format(
+                "Compensated-model base checkpoint mismatch: missing={} unexpected={}".format(
                     incompatible.missing_keys, incompatible.unexpected_keys
                 )
             )
