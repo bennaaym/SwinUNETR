@@ -341,7 +341,22 @@ def main_worker(gpu, args):
 
     if finetune.get("enabled", False) and args.resume is None and args.checkpoint is None:
         load_model_weights(finetune["checkpoint"], model, fold=args.fold, role="fine-tuning student")
-        print("Fine-tuning starts at epoch 0 with a fresh optimizer and scheduler")
+        if finetune.get("train_all_parameters", False):
+            model.requires_grad_(True)
+        if getattr(args, "experiment_name", None) == "b1_t1c_focused_50_50":
+            total_parameters = sum(parameter.numel() for parameter in model.parameters())
+            trainable_parameters = sum(
+                parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+            )
+            if trainable_parameters != total_parameters:
+                raise RuntimeError("T1c-focused fine-tuning requires every student parameter to be trainable")
+            print("Loaded B1-weighted pretrained weights.")
+            print("Starting fresh fine-tuning.")
+            print("All student parameters are trainable.")
+            print("Total student parameters:", total_parameters)
+            print("Trainable student parameters:", trainable_parameters)
+        else:
+            print("Fine-tuning starts at epoch 0 with a fresh optimizer and scheduler")
     elif finetune.get("enabled", False) and args.resume is not None:
         print("Explicit resume: skipping fine-tuning initialization checkpoint")
     elif finetune.get("enabled", False) and args.checkpoint is not None:
@@ -587,6 +602,13 @@ def main_worker(gpu, args):
             scheduler.step(epoch=start_epoch)
     else:
         scheduler = None
+
+    if (
+        getattr(args, "experiment_name", None) == "b1_t1c_focused_50_50"
+        and args.resume is None
+        and args.checkpoint is None
+    ):
+        print("Optimizer and scheduler initialized from scratch.")
 
     scaler = GradScaler() if args.amp else None
     if args.resume is not None:

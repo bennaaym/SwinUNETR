@@ -139,6 +139,9 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     compensator_gradient_batches = 0
     student_feature_shape = None
     teacher_feature_shape = None
+    trainable_parameter_count = sum(
+        parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+    )
     kd_config = getattr(args, "knowledge_distillation", {"enabled": False})
     kd_enabled = kd_config.get("enabled", False)
     feature_kd_config = getattr(args, "feature_kd", {"enabled": False})
@@ -600,6 +603,8 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                         "time {:.2f}s".format(time.time() - start_time),
                     ]
                 )
+                if getattr(args, "experiment_name", None) == "b1_t1c_focused_50_50":
+                    fields.insert(-1, "trainable_parameters: {}".format(trainable_parameter_count))
                 print(*fields)
             else:
                 # Preserve the legacy B0/B1/B2/B3 console format.
@@ -673,9 +678,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         "multi_scale_compensation_active": bool(multi_enabled and kd_batches > 0),
         "cross_scale_compensation_active": bool(cross_enabled and kd_batches > 0),
         "training_condition": "no_t1c" if cross_segmentation_only else None,
-        "trainable_parameter_count": sum(
-            parameter.numel() for parameter in model.parameters() if parameter.requires_grad
-        ),
+        "trainable_parameter_count": trainable_parameter_count,
         "compensator_gradient_batches": int(compensator_gradient_batches),
         "L24": float(run_scale_delta_losses["24"].avg),
         "L48": float(run_scale_delta_losses["48"].avg),
@@ -791,6 +794,31 @@ def _training_validation_condition(args):
         return name, masks[name]
     legacy_mask = _legacy_validation_mask(args)
     return ("all" if legacy_mask is None else f"drop_channel_{args.drop_channel}", legacy_mask)
+
+
+def _training_validation_conditions(args):
+    """Return every condition monitored during a configured validation cycle."""
+    names = getattr(args, "training_validation_masks", None)
+    if not names:
+        return [_training_validation_condition(args)]
+    masks = getattr(args, "validation_modality_masks", {})
+    return [(name, masks[name]) for name in names]
+
+
+def _primary_checkpoint_filename(args):
+    if getattr(args, "cross_scale_compensation", {}).get("enabled", False):
+        return "best_no_t1c.pt"
+    if getattr(args, "save_best_all", False):
+        return "best_all.pt"
+    return "model.pt"
+
+
+def _selected_validation_mean(results, selection_condition, current_best):
+    """Return the selected metric and whether it strictly improves the current best."""
+    if selection_condition not in results:
+        raise KeyError(f"Validation did not produce selection condition '{selection_condition}'")
+    value = float(np.mean(results[selection_condition]))
+    return value, value > current_best
 
 
 def validate_modality_conditions(
@@ -981,6 +1009,12 @@ def run_training(
             writer.add_scalar("training/segmentation_loss", metrics.get("segmentation_loss", train_loss), epoch)
             writer.add_scalar("training/total_loss", metrics.get("total_loss", train_loss), epoch)
             writer.add_scalar("training/learning_rate", optimizer.param_groups[0]["lr"], epoch)
+            if getattr(args, "experiment_name", None) == "b1_t1c_focused_50_50":
+                writer.add_scalar(
+                    "training/trainable_parameter_count",
+                    metrics.get("trainable_parameter_count", 0),
+                    epoch,
+                )
             if getattr(args, "knowledge_distillation", {}).get("enabled", False):
                 writer.add_scalar("training/kd_total_loss", metrics.get("kd_loss", 0.0), epoch)
                 writer.add_scalar(
@@ -1068,7 +1102,7 @@ def run_training(
                 model_inferer,
                 post_sigmoid,
                 post_pred,
-                conditions=[_training_validation_condition(args)],
+                conditions=_training_validation_conditions(args),
             )
 
             if args.rank == 0:
@@ -1108,8 +1142,10 @@ def run_training(
                 if args.config is not None:
                     _save_validation_metrics(epoch, validation_results, args)
                 _log_validation_summary(epoch, validation_results, args)
-                val_avg_acc = np.mean(val_acc)
-                if val_avg_acc > val_acc_max:
+                val_avg_acc, is_new_best = _selected_validation_mean(
+                    validation_results, selection, val_acc_max
+                )
+                if is_new_best:
                     cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
                     label = "no-T1c" if cross_enabled else ""
                     print("new best {} ({:.6f} --> {:.6f}). ".format(label, val_acc_max, val_avg_acc))
@@ -1121,13 +1157,28 @@ def run_training(
                             model,
                             epoch,
                             args,
-                            filename="best_no_t1c.pt" if cross_enabled else "model.pt",
+                            filename=_primary_checkpoint_filename(args),
                             best_acc=val_acc_max,
                             optimizer=optimizer,
                             scheduler=scheduler,
                         )
+                print(
+                    "Current best all-modal mean Dice: {:.6f} (epoch {})".format(
+                        val_acc_max, best_epoch
+                    )
+                    if selection == "all"
+                    else "Current best [{}] mean Dice: {:.6f} (epoch {})".format(
+                        selection, val_acc_max, best_epoch
+                    )
+                )
             cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
-            if args.rank == 0 and args.logdir is not None and args.save_checkpoint and not cross_enabled:
+            if (
+                args.rank == 0
+                and args.logdir is not None
+                and args.save_checkpoint
+                and not cross_enabled
+                and not getattr(args, "save_best_all", False)
+            ):
                 save_checkpoint(model, epoch, args, best_acc=val_acc_max, filename="model_final.pt")
                 if b_new_best:
                     print("Copying to model.pt new best model!!!!")
@@ -1136,9 +1187,10 @@ def run_training(
         if scheduler is not None:
             scheduler.step()
         if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
-            if getattr(args, "cross_scale_compensation", {}).get("enabled", False) and getattr(
-                args, "save_last", True
-            ):
+            if (
+                getattr(args, "cross_scale_compensation", {}).get("enabled", False)
+                or getattr(args, "save_best_all", False)
+            ) and getattr(args, "save_last", True):
                 save_checkpoint(model, epoch, args, best_acc=val_acc_max, filename="last.pt")
             save_training_checkpoint(
                 model=model,
@@ -1155,7 +1207,7 @@ def run_training(
         if args.distributed:
             torch.distributed.barrier()
         cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
-        best_filename = "best_no_t1c.pt" if cross_enabled else "model.pt"
+        best_filename = _primary_checkpoint_filename(args)
         best_checkpoint_path = os.path.join(args.logdir, best_filename)
         if not os.path.isfile(best_checkpoint_path):
             raise FileNotFoundError(

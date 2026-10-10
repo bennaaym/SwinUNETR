@@ -52,12 +52,23 @@ _SECTION_ARGUMENTS = {
     },
     "checkpoint": {
         "save_checkpoint": "save_checkpoint",
+        "save_best_all": "save_best_all",
         "save_best_no_t1c": "save_best_no_t1c",
         "save_last": "save_last",
     },
 }
 
-_FINETUNE_KEYS = {"enabled", "checkpoint"}
+_FINETUNE_KEYS = {
+    "enabled",
+    "checkpoint",
+    "restore_optimizer",
+    "restore_scheduler",
+    "restore_epoch",
+    "train_all_parameters",
+    "freeze_backbone",
+    "freeze_decoder",
+    "freeze_head",
+}
 _KD_KEYS = {"enabled", "teacher_checkpoint", "apply_only_when_missing", "lambda_kd", "region_weights"}
 _FEATURE_KD_KEYS = {
     "enabled",
@@ -145,6 +156,11 @@ _B1_WEIGHTED_PROBABILITIES = {
     "no_t1c": 0.17,
     "no_t2w": 0.08,
     "no_t2f": 0.17,
+}
+_T1C_FOCUSED_EXPERIMENT = "b1_t1c_focused_50_50"
+_T1C_FOCUSED_MASKS = {
+    "all": EXPECTED_B1_MASKS["all"],
+    "no_t1c": EXPECTED_B1_MASKS["no_t1c"],
 }
 
 
@@ -260,6 +276,7 @@ def validate_experiment_config(config):
         if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or tolerance < 0:
             raise ValueError("learned_comp_tolerance must be a non-negative number")
 
+    t1c_focused = config.get("experiment", {}).get("name") == _T1C_FOCUSED_EXPERIMENT
     cross_compensation = config.get("cross_scale_compensation", {})
     if not isinstance(cross_compensation, dict):
         raise ValueError("cross_scale_compensation must be a mapping")
@@ -309,8 +326,11 @@ def validate_experiment_config(config):
     if enabled:
         if config.get("model", {}).get("in_channels", 4) != 4:
             raise ValueError("B1 requires model.in_channels = 4")
-        if missing.get("strategy") != "random_single_drop":
-            raise ValueError("missing_modality.strategy must be 'random_single_drop' for B1")
+        expected_strategy = "weighted_mask_sampling" if t1c_focused else "random_single_drop"
+        if missing.get("strategy") != expected_strategy:
+            raise ValueError(
+                f"missing_modality.strategy must be '{expected_strategy}' for this experiment"
+            )
         channel_order = missing.get("channel_order")
         if channel_order != EXPECTED_CHANNEL_ORDER:
             raise ValueError(
@@ -340,7 +360,9 @@ def validate_experiment_config(config):
             raise ValueError("training mask names must be unique")
         configured_masks = {mask["name"]: mask["values"] for mask in masks}
         expected_training_masks = (
-            {"no_t1c": EXPECTED_B1_MASKS["no_t1c"]} if cross_enabled else EXPECTED_B1_MASKS
+            _T1C_FOCUSED_MASKS
+            if t1c_focused
+            else ({"no_t1c": EXPECTED_B1_MASKS["no_t1c"]} if cross_enabled else EXPECTED_B1_MASKS)
         )
         if configured_masks != expected_training_masks:
             raise ValueError(f"Training masks must be exactly {expected_training_masks}")
@@ -361,6 +383,25 @@ def validate_experiment_config(config):
         raise ValueError("finetune.enabled must be true or false")
     if finetune_enabled and not finetune.get("checkpoint"):
         raise ValueError("finetune.checkpoint is required when fine-tuning is enabled")
+    if t1c_focused:
+        required_finetune = {
+            "enabled": True,
+            "restore_optimizer": False,
+            "restore_scheduler": False,
+            "restore_epoch": False,
+            "train_all_parameters": True,
+            "freeze_backbone": False,
+            "freeze_decoder": False,
+            "freeze_head": False,
+        }
+        for key, expected in required_finetune.items():
+            if finetune.get(key) is not expected:
+                raise ValueError(f"T1c-focused fine-tuning requires finetune.{key}: {str(expected).lower()}")
+        expected_checkpoint = "./runs/b1_modality_dropout_weighted/fold_2/model.pt"
+        if finetune.get("checkpoint") != expected_checkpoint:
+            raise ValueError(
+                f"T1c-focused fine-tuning must initialize from '{expected_checkpoint}'"
+            )
 
     kd = config.get("knowledge_distillation", {})
     if not isinstance(kd, dict):
@@ -559,7 +600,12 @@ def validate_experiment_config(config):
         if architecture != "swinunetr":
             raise ValueError("B4 fine-tuning requires model.architecture = 'swinunetr'")
         actual = {mask["name"]: float(mask["probability"]) for mask in missing["training_masks"]}
-        if cross_enabled:
+        if t1c_focused:
+            if actual != {"all": 0.5, "no_t1c": 0.5}:
+                raise ValueError("T1c-focused training requires exactly all=0.50 and no_t1c=0.50")
+            if any((kd_enabled, output_kd_enabled, feature_kd_enabled, compensation_enabled, multi_enabled, cross_enabled)):
+                raise ValueError("T1c-focused fine-tuning must not enable KD or compensation")
+        elif cross_enabled:
             if actual != {"no_t1c": 1.0}:
                 raise ValueError("Cross-scale compensation training must be 100% no_t1c")
         elif actual != _B1_WEIGHTED_PROBABILITIES:
@@ -571,6 +617,16 @@ def validate_experiment_config(config):
     training_validation_mask = validation.get("training_validation_mask", "all")
     if not isinstance(training_validation_mask, str) or not training_validation_mask:
         raise ValueError("validation.training_validation_mask must be a non-empty mask name")
+    training_validation_masks = validation.get("training_validation_masks")
+    if training_validation_masks is not None:
+        if (
+            not isinstance(training_validation_masks, list)
+            or not training_validation_masks
+            or len(training_validation_masks) != len(set(training_validation_masks))
+        ):
+            raise ValueError("validation.training_validation_masks must be a non-empty list of unique names")
+    if t1c_focused and training_validation_masks != ["all", "no_t1c"]:
+        raise ValueError("T1c-focused validation must evaluate exactly [all, no_t1c]")
     evaluate_masks = validation.get("evaluate_modality_masks_after_training", False)
     if not isinstance(evaluate_masks, bool):
         raise ValueError("validation.evaluate_modality_masks_after_training must be true or false")
@@ -588,6 +644,8 @@ def validate_experiment_config(config):
             raise ValueError(
                 f"validation.training_validation_mask '{training_validation_mask}' is not a validation mask"
             )
+        if training_validation_masks is not None and any(name not in masks for name in training_validation_masks):
+            raise ValueError("Every training validation condition must name a configured validation mask")
 
         checkpoint = config.get("checkpoint", {})
         selection = checkpoint.get("selection_condition", "all")
@@ -598,12 +656,14 @@ def validate_experiment_config(config):
             raise ValueError(f"checkpoint selection condition must be '{expected_selection}'")
         if checkpoint.get("selection_metric", "mean_dice") != "mean_dice":
             raise ValueError("checkpoint.selection_metric must be 'mean_dice'")
+        if t1c_focused and checkpoint.get("save_best_all") is not True:
+            raise ValueError("T1c-focused fine-tuning must save best_all.pt")
         if cross_enabled:
             if checkpoint.get("save_best_no_t1c", True) is not True:
                 raise ValueError("Cross-scale compensation must save best_no_t1c.pt")
             if not isinstance(checkpoint.get("save_last", True), bool):
                 raise ValueError("checkpoint.save_last must be true or false")
-        if training_validation_mask != selection:
+        if not t1c_focused and training_validation_mask != selection:
             raise ValueError("training validation mask and checkpoint selection condition must match")
         if evaluate_masks and not checkpoint.get("save_checkpoint", False):
             raise ValueError("post-training modality evaluation requires checkpoint.save_checkpoint = true")
@@ -643,6 +703,7 @@ def config_to_argparse_defaults(config):
         if section == "validation":
             special = {
                 "training_validation_mask",
+                "training_validation_masks",
                 "evaluate_modality_masks_after_training",
                 "modality_masks",
             }
@@ -680,6 +741,7 @@ def config_to_argparse_defaults(config):
     defaults["b3"] = config.get("model", {}).get("b3")
     validation = config.get("validation", {})
     defaults["training_validation_mask"] = validation.get("training_validation_mask", "all")
+    defaults["training_validation_masks"] = validation.get("training_validation_masks")
     defaults["evaluate_modality_masks_after_training"] = validation.get(
         "evaluate_modality_masks_after_training", False
     )
