@@ -94,6 +94,18 @@ def residual_prediction_loss(delta_pred, teacher_feature, student_feature):
     return torch.mean(torch.abs(delta_pred - delta_target)), delta_target
 
 
+def b6_segmentation_loss(logits, target, delta_logits, dice_loss, bce_weight=0.5, delta_reg_weight=1e-4):
+    """Direct sigmoid Dice+BCE objective on repository channels TC=0 and ET=2."""
+    selected = (0, 2)
+    region_logits = logits[:, selected]
+    region_target = target[:, selected]
+    dice = dice_loss(region_logits, region_target)
+    bce = F.binary_cross_entropy_with_logits(region_logits, region_target)
+    delta_regularization = torch.mean(delta_logits.square())
+    total = dice + float(bce_weight) * bce + float(delta_reg_weight) * delta_regularization
+    return total, {"dice": dice, "bce": bce, "delta_regularization": delta_regularization}
+
+
 def _select_active_samples(tensor, indices):
     """Avoid a full-tensor copy when every sample in the batch is active."""
     if indices.numel() == tensor.shape[0]:
@@ -137,6 +149,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     kd_batches = 0
     teacher_calls = 0
     compensator_gradient_batches = 0
+    correction_gradient_batches = 0
     student_feature_shape = None
     teacher_feature_shape = None
     trainable_parameter_count = sum(
@@ -155,10 +168,16 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     cross_segmentation_only = cross_enabled and cross_config.get(
         "mode", "residual_distillation"
     ) == "segmentation_only"
+    b6_config = getattr(args, "b6", {"enabled": False})
+    b6_enabled = b6_config.get("enabled", False)
+    b6_batches = 0
+    run_b6_dice = AverageMeter()
+    run_b6_bce = AverageMeter()
+    run_b6_delta_reg = AverageMeter()
     if sum(bool(value) for value in (
-        kd_enabled, feature_kd_enabled, compensation_enabled, multi_enabled, cross_enabled
+        kd_enabled, feature_kd_enabled, compensation_enabled, multi_enabled, cross_enabled, b6_enabled
     )) > 1:
-        raise ValueError("Output KD, feature KD, B4c, B5, and cross-scale compensation are mutually exclusive")
+        raise ValueError("Output KD, feature KD, B4c, B5, cross-scale compensation, and B6a are mutually exclusive")
     teacher_required = (
         kd_enabled
         or feature_kd_enabled
@@ -172,24 +191,36 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         [parameter._version for parameter in teacher.parameters()] if teacher is not None else []
     )
     mask_counts = {mask["name"]: 0 for mask in getattr(args, "missing_modality", {}).get("training_masks", [])}
+    tumor_sampling = getattr(args, "sampling", {}).get("strategy") == "tumor_aware"
+    crop_counts = None
     for idx, batch_data in enumerate(loader):
         if isinstance(batch_data, list):
             data, target = batch_data
         else:
             data, target = batch_data["image"], batch_data["label"]
         x_full, target = data.cuda(args.rank), target.cuda(args.rank)
+        if tumor_sampling:
+            batch_crop_counts = torch.stack(
+                [
+                    target.ne(0).flatten(1).any(dim=1).sum(),
+                    target[:, 0].ne(0).flatten(1).any(dim=1).sum(),
+                    target[:, 1].ne(0).flatten(1).any(dim=1).sum(),
+                    target[:, 2].ne(0).flatten(1).any(dim=1).sum(),
+                ]
+            ).to(dtype=torch.long)
+            crop_counts = batch_crop_counts if crop_counts is None else crop_counts + batch_crop_counts
         # DataLoader collation marks MONAI tensors as batched. B4a's batch
         # selection then asks MetaTensor to decollate advanced-index metadata,
         # which can fail. Transforms are complete here and KD does not consume
         # spatial metadata, so unwrap only the KD path; legacy runs are untouched.
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled) and isinstance(x_full, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled) and isinstance(x_full, MetaTensor):
             x_full = x_full.as_tensor()
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled) and isinstance(target, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled) and isinstance(target, MetaTensor):
             target = target.as_tensor()
         data, batch_mask_counts, sample_masks = apply_random_modality_mask(
             x_full, getattr(args, "missing_modality", {"enabled": False}), return_mask=True
         )
-        if feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled:
+        if feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled:
             # B4b/B4c explicitly derive both views from this one post-transform
             # tensor: clone for the student, then mask only that clone.
             data = x_full.clone()
@@ -202,7 +233,12 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         with autocast(enabled=args.amp):
             kd_active = sample_masks.eq(sample_masks.new_tensor([1, 0, 1, 1])).all(dim=1)
             compensation_state = None
-            if (compensation_enabled or multi_enabled or cross_enabled) and kd_active.any():
+            correction_state = None
+            if b6_enabled and kd_active.any():
+                logits, correction_state = model(
+                    data, modality_mask=sample_masks, return_correction=True
+                )
+            elif (compensation_enabled or multi_enabled or cross_enabled) and kd_active.any():
                 logits, compensation_state = model(
                     data, modality_mask=sample_masks, return_compensation=True
                 )
@@ -214,7 +250,20 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                 logits = model(data, modality_mask=sample_masks)
             else:
                 logits = model(data)
-            segmentation_loss = loss_func(logits, target)
+            if b6_enabled:
+                if not kd_active.all() or correction_state is None:
+                    raise RuntimeError("B6a training batches must be 100% exact no-T1c")
+                segmentation_loss, b6_losses = b6_segmentation_loss(
+                    logits,
+                    target,
+                    correction_state["delta_logits"],
+                    loss_func,
+                    bce_weight=b6_config.get("bce_weight", 0.5),
+                    delta_reg_weight=b6_config.get("delta_reg_weight", 1e-4),
+                )
+                b6_batches += 1
+            else:
+                segmentation_loss = loss_func(logits, target)
             loss = segmentation_loss
             kd_loss = logits.new_zeros(())
             weighted_kd_loss = logits.new_zeros(())
@@ -470,6 +519,16 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                 for parameter in unwrapped.cross_scale_compensator.parameters()
             ):
                 compensator_gradient_batches += 1
+        if b6_enabled:
+            unwrapped = model.module if hasattr(model, "module") else model
+            correction_ids = {id(parameter) for parameter in unwrapped.correction_head.parameters()}
+            if any(
+                parameter.grad is not None and id(parameter) not in correction_ids
+                for parameter in model.parameters()
+            ):
+                raise RuntimeError("Frozen B1 parameters received gradients")
+            if any(parameter.grad is not None for parameter in unwrapped.correction_head.parameters()):
+                correction_gradient_batches += 1
         if args.amp:
             scaler.step(optimizer)
             scaler.update()
@@ -483,6 +542,10 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         else:
             run_loss.update(loss.item(), n=args.batch_size)
         run_seg_loss.update(segmentation_loss.item(), n=data.shape[0])
+        if b6_enabled:
+            run_b6_dice.update(b6_losses["dice"].item(), n=data.shape[0])
+            run_b6_bce.update(b6_losses["bce"].item(), n=data.shape[0])
+            run_b6_delta_reg.update(b6_losses["delta_regularization"].item(), n=data.shape[0])
         if kd_enabled and kd_active.any():
             active_samples = int(kd_active.sum().item())
             run_kd_loss.update(kd_loss.item(), n=active_samples)
@@ -514,7 +577,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                         relative_reductions[scale].item(), n=active_samples
                     )
         if args.rank == 0:
-            if getattr(args, "finetune", {}).get("enabled", False):
+            if getattr(args, "finetune", {}).get("enabled", False) or b6_enabled:
                 fields = [
                     "Epoch {}/{} {}/{}".format(epoch, args.max_epochs, idx, len(loader)),
                     "seg_loss: {:.4f}".format(segmentation_loss.item()),
@@ -596,6 +659,14 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                             ],
                             ]
                         )
+                if b6_enabled:
+                    fields.extend(
+                        [
+                            "b6_dice_tc_et: {:.4f}".format(b6_losses["dice"].item()),
+                            "b6_bce_tc_et: {:.4f}".format(b6_losses["bce"].item()),
+                            "b6_delta_reg: {:.4f}".format(b6_losses["delta_regularization"].item()),
+                        ]
+                    )
                 fields.extend(
                     [
                         "total_loss: {:.4f}".format(loss.item()),
@@ -627,6 +698,18 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             for name, count in zip(names, count_tensor.cpu().tolist()):
                 percentage = 100.0 * count / total if total else 0.0
                 print("  {:8s} count={:6d} ({:6.2f}%)".format(name, count, percentage))
+    crop_diagnostics = {}
+    if tumor_sampling and crop_counts is not None:
+        if args.distributed:
+            torch.distributed.all_reduce(crop_counts, op=torch.distributed.ReduceOp.SUM)
+        crop_diagnostics = dict(
+            zip(("any_foreground", "TC", "WT", "ET"), crop_counts.cpu().tolist())
+        )
+        if args.rank == 0:
+            print("Tumor-aware training crop diagnostics:")
+            print("  crops containing any foreground:", crop_diagnostics["any_foreground"])
+            for region in ("TC", "WT", "ET"):
+                print("  crops containing {}: {}".format(region, crop_diagnostics[region]))
     if multi_enabled and args.rank == 0:
         print("B5 no-T1c epoch residual means:")
         for scale in ("24", "48", "96"):
@@ -660,6 +743,8 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             raise RuntimeError("Teacher call accounting is inconsistent")
     if cross_segmentation_only and kd_batches > 0 and compensator_gradient_batches == 0:
         raise RuntimeError("Segmentation loss produced no compensator gradients during the epoch")
+    if b6_enabled and b6_batches > 0 and correction_gradient_batches == 0:
+        raise RuntimeError("B6a objective produced no correction-head gradients during the epoch")
     args._last_train_metrics = {
         "segmentation_loss": float(run_seg_loss.avg),
         "kd_loss": float(run_kd_loss.avg),
@@ -680,6 +765,11 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         "training_condition": "no_t1c" if cross_segmentation_only else None,
         "trainable_parameter_count": trainable_parameter_count,
         "compensator_gradient_batches": int(compensator_gradient_batches),
+        "correction_gradient_batches": int(correction_gradient_batches),
+        "b6_active_batches": int(b6_batches),
+        "b6_dice_loss": float(run_b6_dice.avg),
+        "b6_bce_loss": float(run_b6_bce.avg),
+        "b6_delta_regularization": float(run_b6_delta_reg.avg),
         "L24": float(run_scale_delta_losses["24"].avg),
         "L48": float(run_scale_delta_losses["48"].avg),
         "L96": float(run_scale_delta_losses["96"].avg),
@@ -695,6 +785,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         "student_feature_shape": student_feature_shape,
         "teacher_feature_shape": teacher_feature_shape,
         "mask_counts": dict(mask_counts),
+        "crop_diagnostics": crop_diagnostics,
     }
     if cross_segmentation_only:
         for name in (
@@ -806,6 +897,8 @@ def _training_validation_conditions(args):
 
 
 def _primary_checkpoint_filename(args):
+    if getattr(args, "b6", {}).get("enabled", False):
+        return "best_b6.pt"
     if getattr(args, "cross_scale_compensation", {}).get("enabled", False):
         return "best_no_t1c.pt"
     if getattr(args, "save_best_all", False):
@@ -813,11 +906,17 @@ def _primary_checkpoint_filename(args):
     return "model.pt"
 
 
-def _selected_validation_mean(results, selection_condition, current_best):
-    """Return the selected metric and whether it strictly improves the current best."""
+def _selected_validation_mean(results, selection_condition, current_best, selection_metric="mean_dice"):
+    """Return the configured selection score and whether it improves the best."""
     if selection_condition not in results:
         raise KeyError(f"Validation did not produce selection condition '{selection_condition}'")
-    value = float(np.mean(results[selection_condition]))
+    values = results[selection_condition]
+    if selection_metric == "et_tc_mean":
+        value = (float(values[_REGION_CHANNELS["et"]]) + float(values[_REGION_CHANNELS["tc"]])) / 2.0
+    elif selection_metric == "mean_dice":
+        value = float(np.mean(values))
+    else:
+        raise ValueError(f"Unsupported checkpoint selection metric '{selection_metric}'")
     return value, value > current_best
 
 
@@ -843,7 +942,7 @@ def validate_modality_conditions(
     return results
 
 
-def _metrics_record(epoch, results):
+def _metrics_record(epoch, results, include_b6_score=False):
     record = {"epoch": epoch}
     for name, values in results.items():
         record[name] = {
@@ -852,6 +951,12 @@ def _metrics_record(epoch, results):
             "WT": float(values[1]),
             "mean": float(np.mean(values)),
         }
+    if include_b6_score and "no_t1c" in results:
+        values = results["no_t1c"]
+        record["b6_selection_score"] = (
+            float(values[_REGION_CHANNELS["et"]])
+            + float(values[_REGION_CHANNELS["tc"]])
+        ) / 2.0
     return record
 
 
@@ -868,6 +973,10 @@ def _log_validation_summary(epoch, results, args):
                 np.mean(values),
             )
         )
+    if getattr(args, "b6", {}).get("enabled", False) and "no_t1c" in results:
+        values = results["no_t1c"]
+        score = (float(values[_REGION_CHANNELS["et"]]) + float(values[_REGION_CHANNELS["tc"]])) / 2.0
+        print("B6 target score [no_t1c] (ET+TC)/2={:.6f}".format(score))
 
 
 def _log_b5_comparison(results, args):
@@ -898,17 +1007,36 @@ def _save_validation_metrics(epoch, results, args, filename=None):
     filename = filename or "epoch_{:04d}.json".format(epoch)
     path = os.path.join(metrics_dir, filename)
     with open(path, "w", encoding="utf-8") as stream:
-        json.dump(_metrics_record(epoch, results), stream, indent=2)
+        json.dump(
+            _metrics_record(
+                epoch,
+                results,
+                include_b6_score=getattr(args, "b6", {}).get("enabled", False),
+            ),
+            stream,
+            indent=2,
+        )
     print("Saved validation metrics", path)
 
 
-def save_checkpoint(model, epoch, args, filename="model.pt", best_acc=0, optimizer=None, scheduler=None):
+def save_checkpoint(
+    model,
+    epoch,
+    args,
+    filename="model.pt",
+    best_acc=0,
+    optimizer=None,
+    scheduler=None,
+    selection_metrics=None,
+):
     state_dict = model.state_dict() if not args.distributed else model.module.state_dict()
     save_dict = {"epoch": epoch, "best_acc": best_acc, "state_dict": state_dict}
     if optimizer is not None:
         save_dict["optimizer"] = optimizer.state_dict()
     if scheduler is not None:
         save_dict["scheduler"] = scheduler.state_dict()
+    if selection_metrics is not None:
+        save_dict["selection_metrics"] = dict(selection_metrics)
     filename = os.path.join(args.logdir, filename)
     torch.save(save_dict, filename)
     print("Saving checkpoint", filename)
@@ -960,7 +1088,13 @@ def run_training(
         selection = getattr(args, "selection_condition", "all")
         if selection not in validation_results:
             selection = next(iter(validation_results))
-        return float(np.mean(validation_results[selection]))
+        score, _ = _selected_validation_mean(
+            validation_results,
+            selection,
+            -float("inf"),
+            getattr(args, "selection_metric", "mean_dice"),
+        )
+        return score
 
     writer = None
     if args.logdir is not None and args.rank == 0:
@@ -972,6 +1106,7 @@ def run_training(
     else:
         val_acc_max = float(initial_best_metric)
     best_epoch = -1 if initial_best_epoch is None else int(initial_best_epoch)
+    best_b6_metrics = None
     last_val_acc = np.zeros(3)
     if args.rank == 0 and getattr(args, "drop_channel", -1) >= 0:
         print(
@@ -1086,6 +1221,14 @@ def run_training(
                         metrics.get("trainable_parameter_count", 0),
                         epoch,
                     )
+            if getattr(args, "b6", {}).get("enabled", False):
+                writer.add_scalar("training/b6_dice_tc_et", metrics.get("b6_dice_loss", 0.0), epoch)
+                writer.add_scalar("training/b6_bce_tc_et", metrics.get("b6_bce_loss", 0.0), epoch)
+                writer.add_scalar(
+                    "training/b6_delta_regularization",
+                    metrics.get("b6_delta_regularization", 0.0),
+                    epoch,
+                )
             for name, count in metrics.get("mask_counts", {}).items():
                 writer.add_scalar(f"training/modality_count/{name}", count, epoch)
         b_new_best = False
@@ -1139,18 +1282,37 @@ def run_training(
                                     writer.add_scalar(
                                         f"validation/{condition}/{metric_name}", condition_acc[index], epoch
                                     )
+                    if getattr(args, "b6", {}).get("enabled", False):
+                        no_t1c = validation_results["no_t1c"]
+                        writer.add_scalar(
+                            "validation/b6_selection_score",
+                            (float(no_t1c[_REGION_CHANNELS["et"]]) + float(no_t1c[_REGION_CHANNELS["tc"]])) / 2.0,
+                            epoch,
+                        )
                 if args.config is not None:
                     _save_validation_metrics(epoch, validation_results, args)
                 _log_validation_summary(epoch, validation_results, args)
                 val_avg_acc, is_new_best = _selected_validation_mean(
-                    validation_results, selection, val_acc_max
+                    validation_results,
+                    selection,
+                    val_acc_max,
+                    getattr(args, "selection_metric", "mean_dice"),
                 )
                 if is_new_best:
                     cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
-                    label = "no-T1c" if cross_enabled else ""
+                    b6_enabled = getattr(args, "b6", {}).get("enabled", False)
+                    label = "B6 no-T1c ET/TC" if b6_enabled else ("no-T1c" if cross_enabled else "")
                     print("new best {} ({:.6f} --> {:.6f}). ".format(label, val_acc_max, val_avg_acc))
                     val_acc_max = val_avg_acc
                     best_epoch = epoch
+                    if b6_enabled:
+                        no_t1c = validation_results["no_t1c"]
+                        best_b6_metrics = {
+                            "no_t1c_ET": float(no_t1c[_REGION_CHANNELS["et"]]),
+                            "no_t1c_TC": float(no_t1c[_REGION_CHANNELS["tc"]]),
+                            "score": float(val_avg_acc),
+                            "all_mean": float(np.mean(validation_results["all"])),
+                        }
                     b_new_best = True
                     if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
                         save_checkpoint(
@@ -1161,22 +1323,28 @@ def run_training(
                             best_acc=val_acc_max,
                             optimizer=optimizer,
                             scheduler=scheduler,
+                            selection_metrics=best_b6_metrics,
                         )
-                print(
-                    "Current best all-modal mean Dice: {:.6f} (epoch {})".format(
-                        val_acc_max, best_epoch
+                if getattr(args, "b6", {}).get("enabled", False):
+                    print("Current best B6 no-T1c ET/TC score: {:.6f} (epoch {})".format(val_acc_max, best_epoch))
+                else:
+                    print(
+                        "Current best all-modal mean Dice: {:.6f} (epoch {})".format(
+                            val_acc_max, best_epoch
+                        )
+                        if selection == "all"
+                        else "Current best [{}] mean Dice: {:.6f} (epoch {})".format(
+                            selection, val_acc_max, best_epoch
+                        )
                     )
-                    if selection == "all"
-                    else "Current best [{}] mean Dice: {:.6f} (epoch {})".format(
-                        selection, val_acc_max, best_epoch
-                    )
-                )
             cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
+            b6_enabled = getattr(args, "b6", {}).get("enabled", False)
             if (
                 args.rank == 0
                 and args.logdir is not None
                 and args.save_checkpoint
                 and not cross_enabled
+                and not b6_enabled
                 and not getattr(args, "save_best_all", False)
             ):
                 save_checkpoint(model, epoch, args, best_acc=val_acc_max, filename="model_final.pt")
@@ -1189,6 +1357,7 @@ def run_training(
         if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
             if (
                 getattr(args, "cross_scale_compensation", {}).get("enabled", False)
+                or getattr(args, "b6", {}).get("enabled", False)
                 or getattr(args, "save_best_all", False)
             ) and getattr(args, "save_last", True):
                 save_checkpoint(model, epoch, args, best_acc=val_acc_max, filename="last.pt")
@@ -1207,6 +1376,7 @@ def run_training(
         if args.distributed:
             torch.distributed.barrier()
         cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
+        b6_enabled = getattr(args, "b6", {}).get("enabled", False)
         best_filename = _primary_checkpoint_filename(args)
         best_checkpoint_path = os.path.join(args.logdir, best_filename)
         if not os.path.isfile(best_checkpoint_path):
@@ -1221,10 +1391,18 @@ def run_training(
         if args.rank == 0:
             print(
                 "Loaded best {} checkpoint for post-training evaluation: ".format(
-                    "no-T1c" if cross_enabled else "full-modality"
+                    "B6 ET/TC" if b6_enabled else ("no-T1c" if cross_enabled else "full-modality")
                 )
-                + f"epoch={best_epoch}, mean_dice={float(checkpoint.get('best_acc', val_acc_max)):.6f}"
+                + f"epoch={best_epoch}, selection_score={float(checkpoint.get('best_acc', val_acc_max)):.6f}"
             )
+            if b6_enabled and checkpoint.get("selection_metrics"):
+                metrics = checkpoint["selection_metrics"]
+                print("Best B6 score:")
+                print("  epoch:", best_epoch)
+                print("  no_t1c_ET: {:.6f}".format(metrics["no_t1c_ET"]))
+                print("  no_t1c_TC: {:.6f}".format(metrics["no_t1c_TC"]))
+                print("  score: {:.6f}".format(metrics["score"]))
+                print("  all_mean: {:.6f}".format(metrics["all_mean"]))
         post_training_results = validate_modality_conditions(
             model,
             val_loader,

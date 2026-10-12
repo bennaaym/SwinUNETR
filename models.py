@@ -314,6 +314,102 @@ class FrozenCrossScaleCompensatedSwinUNETR(SwinUNETR):
         }
 
 
+class T1cResidualCorrectionHead(nn.Module):
+    """B6a spatial logit correction head for TC and ET."""
+
+    def __init__(self, in_channels=48, hidden_channels=(32, 32, 16)):
+        super().__init__()
+        channels = (in_channels, *hidden_channels)
+        layers = []
+        for input_channels, output_channels in zip(channels, channels[1:]):
+            layers.extend(
+                (
+                    nn.Conv3d(input_channels, output_channels, kernel_size=3, padding=1),
+                    nn.InstanceNorm3d(output_channels),
+                    nn.GELU(),
+                )
+            )
+        self.features = nn.Sequential(*layers)
+        self.out = nn.Conv3d(hidden_channels[-1], 2, kernel_size=1)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, feature):
+        return self.out(self.features(feature))
+
+
+class FrozenT1cResidualHeadSwinUNETR(SwinUNETR):
+    """Frozen B1 with an exact-no-T1c TC/ET logit residual branch."""
+
+    supports_modality_mask = True
+    allows_missing_compensation_weights = True
+    compensation_state_prefixes = ("correction_head.",)
+
+    def __init__(self, *args, hidden_channels=(32, 32, 16), **kwargs):
+        feature_size = kwargs.get("feature_size", 48)
+        super().__init__(*args, **kwargs)
+        self.correction_head = T1cResidualCorrectionHead(feature_size, tuple(hidden_channels))
+
+    @staticmethod
+    def _active_mask(modality_mask, batch_size, device):
+        return FeatureCompensatedSwinUNETR._active_mask(modality_mask, batch_size, device)
+
+    def freeze_backbone(self):
+        self.requires_grad_(False)
+        self.correction_head.requires_grad_(True)
+
+    def train(self, mode=True):
+        super().train(False)
+        self.correction_head.train(mode)
+        return self
+
+    def forward(self, x_in, modality_mask=None, return_correction=False):
+        active = self._active_mask(modality_mask, x_in.shape[0], x_in.device)
+        if not active.any():
+            logits = super().forward(x_in)
+            return (logits, None) if return_correction else logits
+
+        # MONAI 1.1.0 SwinUNETR.forward: encoder1(x_in) is enc0, the
+        # [B, feature_size, 96, 96, 96] full-resolution decoder skip.
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+        dec3 = self.decoder5(dec4, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, enc2)
+        dec0 = self.decoder2(dec1, enc1)
+        out = self.decoder1(dec0, enc0)
+        base_logits = self.out(out)
+
+        active_indices = torch.nonzero(active, as_tuple=False).flatten()
+        active_delta = self.correction_head(enc0.index_select(0, active_indices))
+        delta = torch.zeros(
+            (x_in.shape[0], 2, *base_logits.shape[2:]),
+            dtype=base_logits.dtype,
+            device=base_logits.device,
+        ).index_copy(0, active_indices, active_delta)
+        # Repository convention is [TC, WT, ET]. WT is passed through directly.
+        logits = torch.cat(
+            (
+                base_logits[:, 0:1] + delta[:, 0:1],
+                base_logits[:, 1:2],
+                base_logits[:, 2:3] + delta[:, 1:2],
+            ),
+            dim=1,
+        )
+        if not return_correction:
+            return logits
+        return logits, {
+            "active_mask": active,
+            "feature_96": enc0,
+            "base_logits": base_logits,
+            "delta_logits": delta,
+        }
+
+
 class ModalitySpecificPatchEmbed(nn.Module):
     """Four independent MONAI patch embeddings followed by fixed concatenation."""
 
@@ -528,6 +624,7 @@ def build_model(
     feature_compensation=None,
     multi_scale_compensation=None,
     cross_scale_compensation=None,
+    b6=None,
 ):
     """Build the configured architecture without changing the stock default."""
     architecture = getattr(args, "architecture", SWINUNETR)
@@ -550,8 +647,10 @@ def build_model(
     cross_enabled = cross_config.get("enabled", False)
     if cross_scale_compensation is not None:
         cross_enabled = cross_scale_compensation
-    if sum(bool(value) for value in (compensation_enabled, multi_enabled, cross_enabled)) > 1:
-        raise ValueError("B4c, B5, and frozen cross-scale compensation are mutually exclusive")
+    b6_config = getattr(args, "b6", {"enabled": False})
+    b6_enabled = b6_config.get("enabled", False) if b6 is None else b6
+    if sum(bool(value) for value in (compensation_enabled, multi_enabled, cross_enabled, b6_enabled)) > 1:
+        raise ValueError("B4c, B5, frozen cross-scale compensation, and B6a are mutually exclusive")
     if compensation_enabled:
         if architecture != SWINUNETR:
             raise ValueError("Feature compensation requires architecture='swinunetr'")
@@ -564,6 +663,10 @@ def build_model(
         if architecture != SWINUNETR:
             raise ValueError("Cross-scale compensation requires architecture='swinunetr'")
         model_class = FrozenCrossScaleCompensatedSwinUNETR
+    if b6_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("B6a requires architecture='swinunetr'")
+        model_class = FrozenT1cResidualHeadSwinUNETR
     model_kwargs = dict(
         img_size=(args.roi_x, args.roi_y, args.roi_z),
         in_channels=args.in_channels,
@@ -579,6 +682,8 @@ def build_model(
         model_kwargs["zero_init_output"] = multi_config.get("zero_init_output", True)
     if cross_enabled:
         model_kwargs["hidden_channels"] = cross_config.get("hidden_channels", 48)
+    if b6_enabled:
+        model_kwargs["hidden_channels"] = b6_config.get("hidden_channels", [32, 32, 16])
     return model_class(**model_kwargs)
 
 

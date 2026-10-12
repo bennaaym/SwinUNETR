@@ -109,6 +109,15 @@ _CROSS_SCALE_COMPENSATION_KEYS = {
     "delta_loss",
     "train_only_compensator",
 }
+_B6_KEYS = {
+    "enabled",
+    "checkpoint",
+    "correction_condition",
+    "feature_level",
+    "hidden_channels",
+    "bce_weight",
+    "delta_reg_weight",
+}
 _B5_SCALES = {
     "scale_24": {"enabled": True, "channels": 96, "weight": 0.40},
     "scale_48": {"enabled": True, "channels": 48, "weight": 0.26},
@@ -177,6 +186,20 @@ def validate_experiment_config(config):
     """Validate B0/B1-specific settings once, before any training starts."""
     if not isinstance(config, dict):
         raise ValueError("YAML configuration must be a mapping")
+
+    sampling = config.get("sampling", {})
+    if not isinstance(sampling, dict):
+        raise ValueError("sampling must be a mapping")
+    unknown = set(sampling) - {"strategy", "pos", "neg"}
+    if unknown:
+        raise ValueError(f"Unknown key(s) in sampling: {', '.join(sorted(unknown))}")
+    if sampling:
+        if sampling.get("strategy") != "tumor_aware":
+            raise ValueError("sampling.strategy must be 'tumor_aware'")
+        for key in ("pos", "neg"):
+            value = sampling.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise ValueError(f"sampling.{key} must be a positive number")
 
     eval_only = config.get("eval_only", False)
     if not isinstance(eval_only, bool):
@@ -289,6 +312,30 @@ def validate_experiment_config(config):
     if not isinstance(cross_enabled, bool):
         raise ValueError("cross_scale_compensation.enabled must be true or false")
 
+    b6 = config.get("b6", {})
+    if not isinstance(b6, dict):
+        raise ValueError("b6 must be a mapping")
+    unknown = set(b6) - _B6_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in b6: {', '.join(sorted(unknown))}")
+    b6_enabled = b6.get("enabled", False)
+    if not isinstance(b6_enabled, bool):
+        raise ValueError("b6.enabled must be true or false")
+    if b6_enabled:
+        expected_b1 = "./runs/b1_modality_dropout_weighted/fold_2/model.pt"
+        if b6.get("checkpoint") != expected_b1:
+            raise ValueError(f"B6a must initialize from '{expected_b1}'")
+        if b6.get("correction_condition") != "no_t1c":
+            raise ValueError("b6.correction_condition must be 'no_t1c'")
+        if b6.get("feature_level") != 96:
+            raise ValueError("b6.feature_level must be 96")
+        if b6.get("hidden_channels") != [32, 32, 16]:
+            raise ValueError("b6.hidden_channels must be [32, 32, 16]")
+        for key, default in (("bce_weight", 0.5), ("delta_reg_weight", 1e-4)):
+            value = b6.get(key, default)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError(f"b6.{key} must be a non-negative number")
+
     missing = config.get("missing_modality", {})
     if not isinstance(missing, dict):
         raise ValueError("missing_modality must be a mapping")
@@ -362,7 +409,7 @@ def validate_experiment_config(config):
         expected_training_masks = (
             _T1C_FOCUSED_MASKS
             if t1c_focused
-            else ({"no_t1c": EXPECTED_B1_MASKS["no_t1c"]} if cross_enabled else EXPECTED_B1_MASKS)
+            else ({"no_t1c": EXPECTED_B1_MASKS["no_t1c"]} if (cross_enabled or b6_enabled) else EXPECTED_B1_MASKS)
         )
         if configured_masks != expected_training_masks:
             raise ValueError(f"Training masks must be exactly {expected_training_masks}")
@@ -519,6 +566,17 @@ def validate_experiment_config(config):
         if not isinstance(multi_compensation.get("zero_init_output", True), bool):
             raise ValueError("multi_scale_compensation.zero_init_output must be true or false")
 
+    if b6_enabled:
+        if architecture != "swinunetr":
+            raise ValueError("B6a requires model.architecture = 'swinunetr'")
+        if finetune_enabled:
+            raise ValueError("B6a uses b6.checkpoint and must not enable finetune")
+        if any((kd_enabled, output_kd_enabled, feature_kd_enabled, compensation_enabled, multi_enabled, cross_enabled)):
+            raise ValueError("B6a must be the only KD/compensation mode")
+        actual = {mask["name"]: float(mask["probability"]) for mask in missing["training_masks"]}
+        if actual != {"no_t1c": 1.0}:
+            raise ValueError("B6a training must be 100% no_t1c")
+
     if cross_enabled:
         if not finetune_enabled:
             raise ValueError("Cross-scale compensation requires finetune.enabled = true")
@@ -627,6 +685,8 @@ def validate_experiment_config(config):
             raise ValueError("validation.training_validation_masks must be a non-empty list of unique names")
     if t1c_focused and training_validation_masks != ["all", "no_t1c"]:
         raise ValueError("T1c-focused validation must evaluate exactly [all, no_t1c]")
+    if b6_enabled and training_validation_masks != ["all", "no_t1c"]:
+        raise ValueError("B6a validation must evaluate exactly [all, no_t1c]")
     evaluate_masks = validation.get("evaluate_modality_masks_after_training", False)
     if not isinstance(evaluate_masks, bool):
         raise ValueError("validation.evaluate_modality_masks_after_training must be true or false")
@@ -651,16 +711,17 @@ def validate_experiment_config(config):
         selection = checkpoint.get("selection_condition", "all")
         if selection not in masks:
             raise ValueError(f"checkpoint.selection_condition '{selection}' is not a validation mask")
-        expected_selection = "no_t1c" if cross_enabled else "all"
+        expected_selection = "no_t1c" if (cross_enabled or b6_enabled) else "all"
         if selection != expected_selection:
             raise ValueError(f"checkpoint selection condition must be '{expected_selection}'")
-        if checkpoint.get("selection_metric", "mean_dice") != "mean_dice":
-            raise ValueError("checkpoint.selection_metric must be 'mean_dice'")
+        expected_metric = "et_tc_mean" if b6_enabled else "mean_dice"
+        if checkpoint.get("selection_metric", "mean_dice") != expected_metric:
+            raise ValueError(f"checkpoint.selection_metric must be '{expected_metric}'")
         if t1c_focused and checkpoint.get("save_best_all") is not True:
             raise ValueError("T1c-focused fine-tuning must save best_all.pt")
-        if cross_enabled:
+        if cross_enabled or b6_enabled:
             if checkpoint.get("save_best_no_t1c", True) is not True:
-                raise ValueError("Cross-scale compensation must save best_no_t1c.pt")
+                raise ValueError("Missing-T1c correction experiments must enable save_best_no_t1c")
             if not isinstance(checkpoint.get("save_last", True), bool):
                 raise ValueError("checkpoint.save_last must be true or false")
         if not t1c_focused and training_validation_mask != selection:
@@ -681,6 +742,7 @@ def config_to_argparse_defaults(config):
     defaults = {}
     allowed_sections = set(_SECTION_ARGUMENTS) | {
         "missing_modality",
+        "sampling",
         "finetune",
         "knowledge_distillation",
         "feature_kd",
@@ -688,6 +750,7 @@ def config_to_argparse_defaults(config):
         "feature_compensation",
         "multi_scale_compensation",
         "cross_scale_compensation",
+        "b6",
         "oracle_evaluation",
         "eval_only",
     }
@@ -719,6 +782,8 @@ def config_to_argparse_defaults(config):
                 defaults[argument_name] = values[yaml_key]
 
     defaults["missing_modality"] = config.get("missing_modality", {"enabled": False})
+    if "sampling" in config:
+        defaults["sampling"] = dict(config["sampling"])
     if "eval_only" in config:
         defaults["eval_only"] = config["eval_only"]
     if "oracle_evaluation" in config:
@@ -808,6 +873,16 @@ def config_to_argparse_defaults(config):
                 }
             )
         defaults["cross_scale_compensation"] = {**cross_defaults, **cross_values}
+    if "b6" in config:
+        defaults["b6"] = {
+            "enabled": False,
+            "correction_condition": "no_t1c",
+            "feature_level": 96,
+            "hidden_channels": [32, 32, 16],
+            "bce_weight": 0.5,
+            "delta_reg_weight": 1e-4,
+            **config["b6"],
+        }
     return defaults
 
 
@@ -827,6 +902,12 @@ def log_experiment_config(args):
     print("Fold:", args.fold)
     print("Channel order: 0=t1n, 1=t1c, 2=t2w, 3=t2f")
     print("Missing modality training:", "enabled" if enabled else "disabled")
+    sampling = getattr(args, "sampling", {})
+    if sampling.get("strategy") == "tumor_aware":
+        print("Training crop strategy: tumor-aware")
+        print("Tumor/background sampling ratio: {}:{}".format(sampling["pos"], sampling["neg"]))
+        print("ROI: {}x{}x{}".format(args.roi_x, args.roi_y, args.roi_z))
+        print("Segmentation loss: Dice")
     if enabled:
         print("Strategy:", missing["strategy"])
         print("Training masks:")
@@ -838,6 +919,7 @@ def log_experiment_config(args):
     feature_compensation = getattr(args, "feature_compensation", {"enabled": False})
     multi_compensation = getattr(args, "multi_scale_compensation", {"enabled": False})
     cross_compensation = getattr(args, "cross_scale_compensation", {"enabled": False})
+    b6 = getattr(args, "b6", {"enabled": False})
     print("Fine-tuning initialization:", finetune.get("checkpoint") if finetune.get("enabled", False) else "disabled")
     print("Output knowledge distillation:", "enabled" if kd.get("enabled", False) else "disabled")
     if feature_kd.get("enabled", False):
@@ -854,3 +936,4 @@ def log_experiment_config(args):
         "Frozen cross-scale T1c compensation:",
         "enabled" if cross_compensation.get("enabled", False) else "disabled",
     )
+    print("B6a T1c residual head:", "enabled" if b6.get("enabled", False) else "disabled")

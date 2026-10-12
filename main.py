@@ -179,7 +179,7 @@ parser.add_argument(
     help="BraTS dataset version — controls label-to-channel mapping. "
          "brats2021: ET=label4 (original). "
          "brats2023: ET=label3. "
-         "brats2024: ET=label3, RC=label4 (RC included in WT).",
+         "brats2024: ET=label3, RC=label4 (RC excluded from TC/WT/ET).",
 )
 parser.add_argument(
     "--drop_channel",
@@ -339,6 +339,12 @@ def main_worker(gpu, args):
     resumed_best_acc = None
     resumed_best_epoch = None
 
+    b6_config = getattr(args, "b6", {"enabled": False})
+    if b6_config.get("enabled", False) and args.resume is None and args.checkpoint is None:
+        load_model_weights(
+            b6_config["checkpoint"], model, fold=args.fold, role="B6a frozen B1-weighted backbone"
+        )
+
     if finetune.get("enabled", False) and args.resume is None and args.checkpoint is None:
         load_model_weights(finetune["checkpoint"], model, fold=args.fold, role="fine-tuning student")
         if finetune.get("train_all_parameters", False):
@@ -382,11 +388,36 @@ def main_worker(gpu, args):
     compensation_config = getattr(args, "feature_compensation", {"enabled": False})
     multi_config = getattr(args, "multi_scale_compensation", {"enabled": False})
     cross_config = getattr(args, "cross_scale_compensation", {"enabled": False})
+    b6_config = getattr(args, "b6", {"enabled": False})
     cross_segmentation_only = cross_config.get("enabled", False) and cross_config.get(
         "mode", "residual_distillation"
     ) == "segmentation_only"
     if cross_config.get("enabled", False):
         model.freeze_backbone()
+    if b6_config.get("enabled", False):
+        model.freeze_backbone()
+        total_parameters = sum(parameter.numel() for parameter in model.parameters())
+        correction_parameters = sum(parameter.numel() for parameter in model.correction_head.parameters())
+        frozen_parameters = total_parameters - correction_parameters
+        trainable_ids = {id(parameter) for parameter in model.correction_head.parameters()}
+        if any(parameter.requires_grad != (id(parameter) in trainable_ids) for parameter in model.parameters()):
+            raise RuntimeError("Only B6a correction-head parameters may be trainable")
+        print("B6a frozen B1-weighted residual correction enabled")
+        print("Total parameters:", total_parameters)
+        print("Frozen B1 parameters:", frozen_parameters)
+        print("Trainable correction-head parameters:", correction_parameters)
+        print(
+            "Feature tensor: encoder1(x_in) / enc0 shape",
+            (args.batch_size, args.feature_size, args.roi_x, args.roi_y, args.roi_z),
+        )
+        print("Correction head: Conv3d 48->32->32->16 (3x3) -> 2 (1x1)")
+        print(
+            "Objective: Dice(TC,ET) + {:.3g}*BCE(TC,ET) + {:.3g}*mean(delta^2)".format(
+                float(b6_config.get("bce_weight", 0.5)),
+                float(b6_config.get("delta_reg_weight", 1e-4)),
+            )
+        )
+        print("Teacher: disabled")
     if kd_config.get("enabled", False):
         active_kd_config = kd_config
     elif feature_kd_config.get("enabled", False):
@@ -410,6 +441,7 @@ def main_worker(gpu, args):
             feature_compensation=False,
             multi_scale_compensation=False,
             cross_scale_compensation=False,
+            b6=False,
         )
         load_model_weights(active_kd_config["teacher_checkpoint"], teacher, fold=args.fold, role="KD teacher")
         teacher.requires_grad_(False)
@@ -561,11 +593,12 @@ def main_worker(gpu, args):
                 getattr(args, "feature_compensation", {}).get("enabled", False)
                 or getattr(args, "multi_scale_compensation", {}).get("enabled", False)
                 or getattr(args, "cross_scale_compensation", {}).get("enabled", False)
+                or getattr(args, "b6", {}).get("enabled", False)
             ),
         )
     optimized_parameters = (
         [parameter for parameter in model.parameters() if parameter.requires_grad]
-        if cross_config.get("enabled", False)
+        if (cross_config.get("enabled", False) or b6_config.get("enabled", False))
         else model.parameters()
     )
     if args.optim_name == "adam":
@@ -591,6 +624,14 @@ def main_worker(gpu, args):
         }
         if optimized_ids != expected_ids:
             raise RuntimeError("Optimizer must contain only cross-scale compensator parameters")
+    if b6_config.get("enabled", False):
+        optimized_ids = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+        expected_ids = {
+            id(parameter)
+            for parameter in (model.module if hasattr(model, "module") else model).correction_head.parameters()
+        }
+        if optimized_ids != expected_ids:
+            raise RuntimeError("Optimizer must contain only B6a correction-head parameters")
 
     if args.lrschedule == "warmup_cosine":
         scheduler = LinearWarmupCosineAnnealingLR(

@@ -97,7 +97,7 @@ def _brats_label_transform(dataset: str) -> transforms.MapTransform:
     BraTS2021 : ET = label 4  (original pipeline)
     BraTS2023 : ET = label 3  (label 4 does not exist)
     BraTS2024 : ET = label 3, RC (Resection Cavity) = label 4
-                RC is included in WT (Option B — recommended for post-treatment)
+                RC is excluded from TC, WT, and ET
 
     Output channels in all cases: [TC, WT, ET]
     """
@@ -135,6 +135,51 @@ def _brats_label_transform(dataset: str) -> transforms.MapTransform:
     )
 
 
+def _union_sampling_label(label):
+    """Binary TC/WT/ET union used only to select tumor-aware crop centers."""
+    if isinstance(label, torch.Tensor):
+        return torch.any(label != 0, dim=0, keepdim=True).to(dtype=label.dtype)
+    return np.any(label != 0, axis=0, keepdims=True).astype(label.dtype)
+
+
+def _training_crop_transforms(args):
+    roi = [args.roi_x, args.roi_y, args.roi_z]
+    sampling = getattr(args, "sampling", {})
+    if sampling.get("strategy") != "tumor_aware":
+        return [
+            transforms.CropForegroundd(
+                keys=["image", "label"],
+                source_key="image",
+                k_divisible=roi,
+                allow_smaller=True,
+            ),
+            transforms.RandSpatialCropd(
+                keys=["image", "label"], roi_size=roi, random_size=False
+            ),
+        ]
+
+    return [
+        transforms.CopyItemsd(keys="label", names="sampling_label"),
+        transforms.Lambdad(keys="sampling_label", func=_union_sampling_label),
+        transforms.CropForegroundd(
+            keys=["image", "label", "sampling_label"],
+            source_key="image",
+            k_divisible=roi,
+            allow_smaller=True,
+        ),
+        transforms.RandCropByPosNegLabeld(
+            keys=["image", "label", "sampling_label"],
+            label_key="sampling_label",
+            spatial_size=roi,
+            pos=float(sampling["pos"]),
+            neg=float(sampling["neg"]),
+            num_samples=1,
+            allow_smaller=False,
+        ),
+        transforms.DeleteItemsd(keys="sampling_label"),
+    ]
+
+
 def get_loader(args):
     data_dir = args.data_dir
     datalist_json = args.json_list
@@ -165,12 +210,7 @@ def get_loader(args):
         [
             transforms.LoadImaged(keys=["image", "label"]),
             label_transform,
-            transforms.CropForegroundd(
-                keys=["image", "label"], source_key="image", k_divisible=[args.roi_x, args.roi_y, args.roi_z], allow_smaller=True
-            ),
-            transforms.RandSpatialCropd(
-                keys=["image", "label"], roi_size=[args.roi_x, args.roi_y, args.roi_z], random_size=False
-            ),
+            *_training_crop_transforms(args),
             transforms.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             transforms.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
             transforms.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
