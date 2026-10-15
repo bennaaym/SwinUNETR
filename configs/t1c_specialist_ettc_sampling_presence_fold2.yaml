@@ -1,0 +1,74 @@
+experiment:
+  name: t1c_specialist_ettc_sampling_presence
+  fold: 2
+  seed: 12345
+
+data:
+  dataset: brats2024
+  data_dir: /net/cremi/abennabi/espaces/travail/trdp/SwinUNETR/data/brats2024
+  json_list: ./jsons/brats2024_folds.json
+
+output:
+  logdir: t1c_specialist_ettc_sampling_presence/fold_2
+
+specialist:
+  enabled: true
+  input_modalities: [t1n, t2w, t2f]
+  excluded_modality: t1c
+  initialize_from_scratch: false
+  ettc_aware_sampling: true
+  lesion_presence: true
+  presence_loss_weight: 0.1
+
+crop_sampling:
+  enabled: true
+  et_ratio: 0.50
+  tc_non_et_ratio: 0.30
+  background_ratio: 0.20
+
+finetune:
+  enabled: true
+  checkpoint: ./runs/t1c_missing_3ch_specialist/fold_2/best_et_tc.pt
+  required_epoch: 279
+  restore_optimizer: false
+  restore_scheduler: false
+  restore_epoch: false
+  train_all_parameters: true
+  freeze_backbone: false
+  freeze_decoder: false
+  freeze_head: false
+
+model:
+  architecture: swinunetr
+  in_channels: 3
+  out_channels: 3
+  feature_size: 48
+  roi_x: 96
+  roi_y: 96
+  roi_z: 96
+  use_checkpoint: true
+
+training:
+  max_epochs: 100
+  batch_size: 1
+  workers: 8
+  optim_name: adamw
+  optim_lr: 0.00002
+  reg_weight: 0.00001
+  lrschedule: warmup_cosine
+  warmup_epochs: 5
+  squared_dice: true
+
+missing_modality:
+  enabled: false
+
+validation:
+  val_every: 5
+  sw_batch_size: 4
+  infer_overlap: 0.5
+
+checkpoint:
+  save_checkpoint: true
+  save_last: true
+  selection_condition: all
+  selection_metric: et_tc_mean

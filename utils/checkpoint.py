@@ -102,6 +102,10 @@ def load_model_weights(path, model, fold=None, role="model"):
                     incompatible.missing_keys, incompatible.unexpected_keys
                 )
             )
+        if actual_missing and prefixes == ("presence_head.",):
+            print("Verified newly initialized checkpoint parameters:")
+            for name in sorted(actual_missing):
+                print(" ", name)
     else:
         model.load_state_dict(normalized, strict=True)
 

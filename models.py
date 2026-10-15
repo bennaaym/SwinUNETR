@@ -18,6 +18,55 @@ DEEPEST_ENCODER_FEATURE_LEVEL = "deepest_encoder"
 DEEPEST_ENCODER_FEATURE_TENSOR = "dec4 (encoder10 output)"
 
 
+def _module_output_channels(module):
+    """Infer a module's output width from its actual final convolution."""
+    convolution_channels = [
+        child.out_channels
+        for child in module.modules()
+        if isinstance(child, (nn.Conv1d, nn.Conv2d, nn.Conv3d))
+    ]
+    if not convolution_channels:
+        raise ValueError("Could not infer the deepest encoder channel count")
+    return convolution_channels[-1]
+
+
+class LesionPresenceSwinUNETR(SwinUNETR):
+    """SwinUNETR with a training-only ET/TC crop-presence classifier."""
+
+    allows_missing_compensation_weights = True
+    compensation_state_prefixes = ("presence_head.",)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        channels = _module_output_channels(self.encoder10)
+        self.presence_feature_channels = channels
+        self.presence_head = nn.Sequential(
+            nn.AdaptiveAvgPool3d(1),
+            nn.Flatten(1),
+            nn.Linear(channels, 128),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(128, 2),
+        )
+
+    def forward(self, x_in, return_presence=False):
+        if not return_presence:
+            return super().forward(x_in)
+        captured = []
+
+        def capture_deep_feature(_module, _inputs, output):
+            captured.append(output)
+
+        handle = self.encoder10.register_forward_hook(capture_deep_feature)
+        try:
+            logits = super().forward(x_in)
+        finally:
+            handle.remove()
+        if len(captured) != 1:
+            raise RuntimeError(f"Expected one deepest encoder feature, captured {len(captured)}")
+        return logits, self.presence_head(captured[0])
+
+
 class DeepFeatureCompensation(nn.Module):
     """Small shape-preserving residual predictor used only by B4c."""
 
@@ -649,6 +698,8 @@ def build_model(
         cross_enabled = cross_scale_compensation
     b6_config = getattr(args, "b6", {"enabled": False})
     b6_enabled = b6_config.get("enabled", False) if b6 is None else b6
+    presence_config = getattr(args, "lesion_presence", {"enabled": False})
+    presence_enabled = presence_config.get("enabled", False)
     if sum(bool(value) for value in (compensation_enabled, multi_enabled, cross_enabled, b6_enabled)) > 1:
         raise ValueError("B4c, B5, frozen cross-scale compensation, and B6a are mutually exclusive")
     if compensation_enabled:
@@ -667,6 +718,12 @@ def build_model(
         if architecture != SWINUNETR:
             raise ValueError("B6a requires architecture='swinunetr'")
         model_class = FrozenT1cResidualHeadSwinUNETR
+    if presence_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("Lesion presence requires architecture='swinunetr'")
+        if any((compensation_enabled, multi_enabled, cross_enabled, b6_enabled)):
+            raise ValueError("Lesion presence cannot be combined with compensation or B6")
+        model_class = LesionPresenceSwinUNETR
     model_kwargs = dict(
         img_size=(args.roi_x, args.roi_y, args.roi_z),
         in_channels=args.in_channels,

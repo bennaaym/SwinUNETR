@@ -226,6 +226,20 @@ def main():
 
 def main_worker(gpu, args):
     finetune = getattr(args, "finetune", {"enabled": False})
+    specialist = getattr(args, "specialist", {"enabled": False})
+    specialist_enabled = specialist.get("enabled", False)
+    if specialist_enabled:
+        if args.in_channels != 3 or args.out_channels != 3:
+            raise ValueError("3-channel specialist requires in_channels=3 and out_channels=3")
+        if specialist.get("input_modalities") != ["t1n", "t2w", "t2f"]:
+            raise ValueError("3-channel specialist channel order must be [t1n, t2w, t2f]")
+        if getattr(args, "missing_modality", {}).get("enabled", False):
+            raise ValueError("3-channel specialist must not enable modality dropout")
+        # A fresh specialist run must not import weights from another model.
+        # ``--resume`` is different: it restores this experiment's own full
+        # training state, whose identity is checked by load_training_checkpoint.
+        if not args.eval_only and (args.checkpoint is not None or args.resume_ckpt):
+            raise ValueError("3-channel specialist training must initialize from scratch")
     if args.distributed:
         torch.multiprocessing.set_start_method("fork", force=True)
     np.set_printoptions(formatter={"float": "{: 0.3f}".format}, suppress=True)
@@ -261,6 +275,8 @@ def main_worker(gpu, args):
     pretrained_pth = os.path.join(pretrained_dir, model_name)
 
     model = build_model(args)
+    if specialist_enabled and model.swinViT.patch_embed.proj.in_channels != 3:
+        raise RuntimeError("Constructed specialist model does not have a three-channel patch embedding")
     teacher = None
 
     oracle_config = getattr(args, "oracle_evaluation", {"enabled": False})
@@ -334,6 +350,15 @@ def main_worker(gpu, args):
     )
     pytorch_total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print("Total parameters count", pytorch_total_params)
+    if specialist_enabled and not args.eval_only:
+        initialization = (
+            "resume full training state"
+            if args.resume is not None
+            else ("epoch-279 specialist checkpoint" if finetune.get("enabled", False) else "from scratch")
+        )
+        print("Model initialization:", initialization)
+        print("Modality dropout: disabled")
+        print("Teacher/KD/compensation/B6: disabled")
 
     start_epoch = 0
     resumed_best_acc = None
@@ -346,7 +371,31 @@ def main_worker(gpu, args):
         )
 
     if finetune.get("enabled", False) and args.resume is None and args.checkpoint is None:
-        load_model_weights(finetune["checkpoint"], model, fold=args.fold, role="fine-tuning student")
+        initialization_checkpoint = load_model_weights(
+            finetune["checkpoint"], model, fold=args.fold, role="fine-tuning student"
+        )
+        if specialist_enabled:
+            checkpoint_epoch = initialization_checkpoint.get("epoch")
+            if checkpoint_epoch is None:
+                checkpoint_epoch = initialization_checkpoint.get("training_args", {}).get("epoch")
+            if checkpoint_epoch is None or int(checkpoint_epoch) != int(finetune.get("required_epoch", 279)):
+                raise ValueError(
+                    "Specialist fine-tuning requires checkpoint epoch {}, got {}".format(
+                        finetune.get("required_epoch", 279), checkpoint_epoch
+                    )
+                )
+            checkpoint_score = initialization_checkpoint.get(
+                "best_acc", initialization_checkpoint.get("best_metric")
+            )
+            expected_score = 0.4121016412973404
+            if checkpoint_score is None or not np.isclose(
+                float(checkpoint_score), expected_score, rtol=0.0, atol=1e-10
+            ):
+                raise ValueError(
+                    "Specialist fine-tuning requires epoch-279 ET/TC score {:.10f}, got {}".format(
+                        expected_score, checkpoint_score
+                    )
+                )
         if finetune.get("train_all_parameters", False):
             model.requires_grad_(True)
         if getattr(args, "experiment_name", None) == "b1_t1c_focused_50_50":
@@ -363,6 +412,17 @@ def main_worker(gpu, args):
             print("Trainable student parameters:", trainable_parameters)
         else:
             print("Fine-tuning starts at epoch 0 with a fresh optimizer and scheduler")
+            if specialist_enabled:
+                trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+                total = sum(parameter.numel() for parameter in model.parameters())
+                if trainable != total:
+                    raise RuntimeError("Specialist fine-tuning requires every parameter to be trainable")
+                print("Loaded epoch-279 3-channel specialist checkpoint.")
+                print("All segmentation backbone parameters are trainable.")
+                if getattr(args, "lesion_presence", {}).get("enabled", False):
+                    print("Only presence_head.* parameters were absent and initialized from scratch.")
+                    print("Presence feature channels:", model.presence_feature_channels)
+                    print("Presence head: AdaptiveAvgPool3d(1) -> Linear(C,128) -> GELU -> Dropout(0.1) -> Linear(128,2)")
     elif finetune.get("enabled", False) and args.resume is not None:
         print("Explicit resume: skipping fine-tuning initialization checkpoint")
     elif finetune.get("enabled", False) and args.checkpoint is not None:

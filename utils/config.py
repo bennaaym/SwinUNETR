@@ -7,6 +7,16 @@ import yaml
 
 
 EXPECTED_CHANNEL_ORDER = ["t1n", "t1c", "t2w", "t2f"]
+SPECIALIST_CHANNEL_ORDER = ["t1n", "t2w", "t2f"]
+T1C_MISSING_SPECIALIST = "t1c_missing_3ch_specialist"
+T1C_SPECIALIST_ETTC_SAMPLING = "t1c_specialist_ettc_sampling"
+T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE = "t1c_specialist_ettc_sampling_presence"
+SPECIALIST_EXPERIMENTS = {
+    T1C_MISSING_SPECIALIST,
+    T1C_SPECIALIST_ETTC_SAMPLING,
+    T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE,
+}
+SPECIALIST_EPOCH_279_CHECKPOINT = "./runs/t1c_missing_3ch_specialist/fold_2/best_et_tc.pt"
 EXPECTED_B1_MASKS = {
     "all": [1, 1, 1, 1],
     "no_t1n": [0, 1, 1, 1],
@@ -68,6 +78,7 @@ _FINETUNE_KEYS = {
     "freeze_backbone",
     "freeze_decoder",
     "freeze_head",
+    "required_epoch",
 }
 _KD_KEYS = {"enabled", "teacher_checkpoint", "apply_only_when_missing", "lambda_kd", "region_weights"}
 _FEATURE_KD_KEYS = {
@@ -118,6 +129,16 @@ _B6_KEYS = {
     "bce_weight",
     "delta_reg_weight",
 }
+_SPECIALIST_KEYS = {
+    "enabled",
+    "input_modalities",
+    "excluded_modality",
+    "initialize_from_scratch",
+    "ettc_aware_sampling",
+    "lesion_presence",
+    "presence_loss_weight",
+}
+_CROP_SAMPLING_KEYS = {"enabled", "et_ratio", "tc_non_et_ratio", "background_ratio"}
 _B5_SCALES = {
     "scale_24": {"enabled": True, "channels": 96, "weight": 0.40},
     "scale_48": {"enabled": True, "channels": 48, "weight": 0.26},
@@ -299,7 +320,44 @@ def validate_experiment_config(config):
         if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or tolerance < 0:
             raise ValueError("learned_comp_tolerance must be a non-negative number")
 
-    t1c_focused = config.get("experiment", {}).get("name") == _T1C_FOCUSED_EXPERIMENT
+    experiment = config.get("experiment", {})
+    experiment_name = experiment.get("name")
+    t1c_focused = experiment_name == _T1C_FOCUSED_EXPERIMENT
+    specialist_finetune = experiment_name in {
+        T1C_SPECIALIST_ETTC_SAMPLING,
+        T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE,
+    }
+    specialist = config.get("specialist", {})
+    if not isinstance(specialist, dict):
+        raise ValueError("specialist must be a mapping")
+    unknown = set(specialist) - _SPECIALIST_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in specialist: {', '.join(sorted(unknown))}")
+    specialist_enabled = specialist.get("enabled", False)
+    if not isinstance(specialist_enabled, bool):
+        raise ValueError("specialist.enabled must be true or false")
+    if specialist_enabled != (experiment_name in SPECIALIST_EXPERIMENTS):
+        raise ValueError(
+            "specialist.enabled must be used exactly with a 3-channel specialist experiment"
+        )
+    crop_sampling = config.get("crop_sampling", {})
+    if not isinstance(crop_sampling, dict):
+        raise ValueError("crop_sampling must be a mapping")
+    unknown = set(crop_sampling) - _CROP_SAMPLING_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in crop_sampling: {', '.join(sorted(unknown))}")
+    crop_sampling_enabled = crop_sampling.get("enabled", False)
+    if not isinstance(crop_sampling_enabled, bool):
+        raise ValueError("crop_sampling.enabled must be true or false")
+    if crop_sampling_enabled:
+        ratios = []
+        for key in ("et_ratio", "tc_non_et_ratio", "background_ratio"):
+            value = crop_sampling.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError(f"crop_sampling.{key} must be a non-negative number")
+            ratios.append(float(value))
+        if not math.isclose(sum(ratios), 1.0, rel_tol=0.0, abs_tol=1e-8):
+            raise ValueError("crop_sampling ratios must sum to 1.0")
     cross_compensation = config.get("cross_scale_compensation", {})
     if not isinstance(cross_compensation, dict):
         raise ValueError("cross_scale_compensation must be a mapping")
@@ -620,6 +678,138 @@ def validate_experiment_config(config):
             lambda_delta = cross_compensation.get("lambda_delta", 0.1)
             if isinstance(lambda_delta, bool) or not isinstance(lambda_delta, (int, float)) or lambda_delta < 0:
                 raise ValueError("cross_scale_compensation.lambda_delta must be non-negative")
+
+    if specialist_enabled:
+        model = config.get("model", {})
+        training = config.get("training", {})
+        checkpoint = config.get("checkpoint", {})
+        validation = config.get("validation", {})
+        expected_model = {
+            "in_channels": 3,
+            "out_channels": 3,
+            "feature_size": 48,
+            "roi_x": 96,
+            "roi_y": 96,
+            "roi_z": 96,
+            "use_checkpoint": True,
+        }
+        for key, expected in expected_model.items():
+            if model.get(key) != expected:
+                raise ValueError(f"3-channel specialist requires model.{key} = {expected!r}")
+        if model.get("architecture", "swinunetr") != "swinunetr":
+            raise ValueError("3-channel specialist requires the standard SwinUNETR architecture")
+        if experiment.get("fold") != 2 or experiment.get("seed") != 12345:
+            raise ValueError("3-channel specialist requires fold 2 and seed 12345")
+        if config.get("data", {}).get("dataset") != "brats2024":
+            raise ValueError("3-channel specialist requires the BraTS 2024 target mapping")
+        if specialist.get("input_modalities") != SPECIALIST_CHANNEL_ORDER:
+            raise ValueError(
+                f"specialist.input_modalities must be exactly {SPECIALIST_CHANNEL_ORDER}"
+            )
+        if specialist.get("excluded_modality") != "t1c":
+            raise ValueError("specialist.excluded_modality must be 't1c'")
+        expected_scratch = not specialist_finetune
+        if specialist.get("initialize_from_scratch") is not expected_scratch:
+            raise ValueError(
+                "specialist.initialize_from_scratch must be {}".format(
+                    str(expected_scratch).lower()
+                )
+            )
+        expected_training = {
+            "max_epochs": 100 if specialist_finetune else 300,
+            "batch_size": 1,
+            "workers": 8,
+            "optim_name": "adamw",
+            "optim_lr": 0.00002 if specialist_finetune else 0.0001,
+            "reg_weight": 0.00001,
+            "lrschedule": "warmup_cosine",
+            "warmup_epochs": 5 if specialist_finetune else 50,
+            "squared_dice": True,
+        }
+        for key, expected in expected_training.items():
+            if training.get(key) != expected:
+                raise ValueError(f"3-channel specialist requires training.{key} = {expected!r}")
+        if training.get("noamp", False) is not False:
+            raise ValueError("3-channel specialist requires AMP (training.noamp: false)")
+        expected_validation = {
+            "val_every": 5 if specialist_finetune else 10,
+            "sw_batch_size": 4,
+            "infer_overlap": 0.5,
+        }
+        for key, expected in expected_validation.items():
+            if validation.get(key) != expected:
+                raise ValueError(f"3-channel specialist requires validation.{key} = {expected!r}")
+        if enabled:
+            raise ValueError("3-channel specialist must not enable modality dropout")
+        if sampling:
+            raise ValueError("3-channel specialist must use the standard random crop, not tumor-aware sampling")
+        if specialist_finetune:
+            if not crop_sampling_enabled or crop_sampling != {
+                "enabled": True,
+                "et_ratio": 0.50,
+                "tc_non_et_ratio": 0.30,
+                "background_ratio": 0.20,
+            }:
+                raise ValueError("Specialist fine-tuning requires exact ET/TC/background ratios 0.50/0.30/0.20")
+            if specialist.get("ettc_aware_sampling") is not True:
+                raise ValueError("Specialist fine-tuning requires ettc_aware_sampling: true")
+            if not finetune_enabled:
+                raise ValueError("Specialist ET/TC experiments require fine-tuning")
+            required_finetune = {
+                "checkpoint": SPECIALIST_EPOCH_279_CHECKPOINT,
+                "required_epoch": 279,
+                "restore_optimizer": False,
+                "restore_scheduler": False,
+                "restore_epoch": False,
+                "train_all_parameters": True,
+                "freeze_backbone": False,
+                "freeze_decoder": False,
+                "freeze_head": False,
+            }
+            for key, expected in required_finetune.items():
+                if finetune.get(key) != expected:
+                    raise ValueError(f"Specialist fine-tuning requires finetune.{key} = {expected!r}")
+            presence_expected = experiment_name == T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE
+            if specialist.get("lesion_presence") is not presence_expected:
+                raise ValueError(
+                    f"specialist.lesion_presence must be {str(presence_expected).lower()}"
+                )
+            if presence_expected:
+                if specialist.get("presence_loss_weight") != 0.1:
+                    raise ValueError("S2 requires specialist.presence_loss_weight = 0.1")
+            elif "presence_loss_weight" in specialist:
+                raise ValueError("S1 must not configure a presence loss")
+        else:
+            if crop_sampling_enabled:
+                raise ValueError("The baseline specialist must retain uniform random crops")
+            if specialist.get("ettc_aware_sampling", False) or specialist.get("lesion_presence", False):
+                raise ValueError("The baseline specialist must not enable S1/S2 methods")
+        forbidden_modes = {
+            "finetune": finetune_enabled and not specialist_finetune,
+            "knowledge_distillation": kd_enabled,
+            "feature_kd": feature_kd_enabled,
+            "output_kd": output_kd_enabled,
+            "feature_compensation": compensation_enabled,
+            "multi_scale_compensation": multi_enabled,
+            "cross_scale_compensation": cross_enabled,
+            "b6": b6_enabled,
+            "oracle_evaluation": oracle_enabled,
+        }
+        active_forbidden = [name for name, active in forbidden_modes.items() if active]
+        if active_forbidden:
+            raise ValueError(
+                "3-channel specialist forbids: " + ", ".join(sorted(active_forbidden))
+            )
+        if validation.get("evaluate_modality_masks_after_training", False):
+            raise ValueError("3-channel specialist validation must not apply modality masks")
+        if "modality_masks" in validation or "training_validation_masks" in validation:
+            raise ValueError("3-channel specialist must not configure validation modality masks")
+        if checkpoint.get("save_checkpoint") is not True:
+            raise ValueError("3-channel specialist requires checkpoint.save_checkpoint = true")
+        if checkpoint.get("selection_condition", "all") != "all":
+            raise ValueError("3-channel specialist checkpoint selection condition must be 'all'")
+        if checkpoint.get("selection_metric") != "et_tc_mean":
+            raise ValueError("3-channel specialist checkpoint selection must use (ET + TC) / 2")
     if oracle_enabled:
         if architecture != "swinunetr":
             raise ValueError("Oracle evaluation requires model.architecture = 'swinunetr'")
@@ -652,7 +842,7 @@ def validate_experiment_config(config):
         if feature_kd.get("feature_level", "deepest_encoder") != "deepest_encoder":
             raise ValueError("B4b feature_kd.feature_level must be 'deepest_encoder'")
 
-    if finetune_enabled:
+    if finetune_enabled and not specialist_finetune:
         if not enabled:
             raise ValueError("B4 fine-tuning requires the B1 missing-modality distribution")
         if architecture != "swinunetr":
@@ -741,6 +931,8 @@ def config_to_argparse_defaults(config):
     """Map the small nested YAML schema onto the repository's existing argparse API."""
     defaults = {}
     allowed_sections = set(_SECTION_ARGUMENTS) | {
+        "specialist",
+        "crop_sampling",
         "missing_modality",
         "sampling",
         "finetune",
@@ -782,6 +974,14 @@ def config_to_argparse_defaults(config):
                 defaults[argument_name] = values[yaml_key]
 
     defaults["missing_modality"] = config.get("missing_modality", {"enabled": False})
+    defaults["specialist"] = {"enabled": False, **config.get("specialist", {})}
+    if "crop_sampling" in config:
+        defaults["crop_sampling"] = {"enabled": False, **config["crop_sampling"]}
+    if "lesion_presence" in config.get("specialist", {}):
+        defaults["lesion_presence"] = {
+            "enabled": bool(config["specialist"]["lesion_presence"]),
+            "loss_weight": config["specialist"].get("presence_loss_weight", 0.1),
+        }
     if "sampling" in config:
         defaults["sampling"] = dict(config["sampling"])
     if "eval_only" in config:
@@ -908,6 +1108,21 @@ def log_experiment_config(args):
         print("Tumor/background sampling ratio: {}:{}".format(sampling["pos"], sampling["neg"]))
         print("ROI: {}x{}x{}".format(args.roi_x, args.roi_y, args.roi_z))
         print("Segmentation loss: Dice")
+    crop_sampling = getattr(args, "crop_sampling", {})
+    if crop_sampling.get("enabled", False):
+        print("Training crop strategy: ET/TC-aware raw-label centers")
+        print(
+            "ET/TC-non-ET/background ratios: {:.2f}/{:.2f}/{:.2f}".format(
+                crop_sampling["et_ratio"],
+                crop_sampling["tc_non_et_ratio"],
+                crop_sampling["background_ratio"],
+            )
+        )
+    lesion_presence = getattr(args, "lesion_presence", {})
+    if crop_sampling.get("enabled", False) or lesion_presence.get("enabled", False):
+        print("Lesion-presence auxiliary task:", "enabled" if lesion_presence.get("enabled", False) else "disabled")
+        if lesion_presence.get("enabled", False):
+            print("Presence loss weight:", lesion_presence["loss_weight"])
     if enabled:
         print("Strategy:", missing["strategy"])
         print("Training masks:")
