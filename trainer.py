@@ -140,8 +140,21 @@ def _assert_specialist_tensor(data, args):
         raise RuntimeError(
             f"3-channel specialist expects [B, 3, D, H, W], got {tuple(data.shape)}"
         )
-    if getattr(args, "specialist", {}).get("input_modalities") != ["t1n", "t2w", "t2f"]:
-        raise RuntimeError("Specialist channel order changed from [t1n, t2w, t2f]")
+    specialist = getattr(args, "specialist", {})
+    source_modalities = ["t1n", "t1c", "t2w", "t2f"]
+    input_modalities = specialist.get("input_modalities", [])
+    excluded = [name for name in source_modalities if name not in input_modalities]
+    expected_modalities = [name for name in source_modalities if name not in excluded]
+    declared_excluded = specialist.get("excluded_modality")
+    if (
+        len(excluded) != 1
+        or input_modalities != expected_modalities
+        or (declared_excluded is not None and declared_excluded != excluded[0])
+    ):
+        raise RuntimeError(
+            f"Invalid specialist channel order/exclusion: inputs={input_modalities}, "
+            f"excluded={declared_excluded}"
+        )
 
 
 def _assert_specialist_output(logits, args):
@@ -1071,7 +1084,11 @@ def _training_validation_conditions(args):
 
 def _primary_checkpoint_filename(args):
     if _specialist_enabled(args):
-        return "best_et_tc.pt"
+        return {
+            "et_tc_mean": "best_et_tc.pt",
+            "wt_dice": "best_wt.pt",
+            "mean_dice": "best_mean_dice.pt",
+        }[getattr(args, "selection_metric", "et_tc_mean")]
     if getattr(args, "b6", {}).get("enabled", False):
         return "best_b6.pt"
     if getattr(args, "cross_scale_compensation", {}).get("enabled", False):
@@ -1081,17 +1098,30 @@ def _primary_checkpoint_filename(args):
     return "model.pt"
 
 
+def _selection_score(values, selection_metric):
+    """Compute one checkpoint score from repository-ordered TC/WT/ET Dice."""
+    if selection_metric == "et_tc_mean":
+        return (float(values[_REGION_CHANNELS["et"]]) + float(values[_REGION_CHANNELS["tc"]])) / 2.0
+    if selection_metric == "wt_dice":
+        return float(values[_REGION_CHANNELS["wt"]])
+    if selection_metric == "mean_dice":
+        return float(np.mean(values))
+    raise ValueError(f"Unsupported checkpoint selection metric '{selection_metric}'")
+
+
+def _selection_metric_label(selection_metric):
+    return {
+        "et_tc_mean": "ET/TC mean",
+        "wt_dice": "WT Dice",
+        "mean_dice": "mean Dice",
+    }[selection_metric]
+
+
 def _selected_validation_mean(results, selection_condition, current_best, selection_metric="mean_dice"):
     """Return the configured selection score and whether it improves the best."""
     if selection_condition not in results:
         raise KeyError(f"Validation did not produce selection condition '{selection_condition}'")
-    values = results[selection_condition]
-    if selection_metric == "et_tc_mean":
-        value = (float(values[_REGION_CHANNELS["et"]]) + float(values[_REGION_CHANNELS["tc"]])) / 2.0
-    elif selection_metric == "mean_dice":
-        value = float(np.mean(values))
-    else:
-        raise ValueError(f"Unsupported checkpoint selection metric '{selection_metric}'")
+    value = _selection_score(results[selection_condition], selection_metric)
     return value, value > current_best
 
 
@@ -1117,7 +1147,13 @@ def validate_modality_conditions(
     return results
 
 
-def _metrics_record(epoch, results, include_b6_score=False, include_selection_score=False):
+def _metrics_record(
+    epoch,
+    results,
+    include_b6_score=False,
+    include_selection_score=False,
+    selection_metric="et_tc_mean",
+):
     record = {"epoch": epoch}
     for name, values in results.items():
         record[name] = {
@@ -1133,11 +1169,8 @@ def _metrics_record(epoch, results, include_b6_score=False, include_selection_sc
             + float(values[_REGION_CHANNELS["tc"]])
         ) / 2.0
     if include_selection_score and "all" in results:
-        values = results["all"]
-        record["selection_score"] = (
-            float(values[_REGION_CHANNELS["et"]])
-            + float(values[_REGION_CHANNELS["tc"]])
-        ) / 2.0
+        record["selection_metric"] = selection_metric
+        record["selection_score"] = _selection_score(results["all"], selection_metric)
     return record
 
 
@@ -1160,13 +1193,14 @@ def _log_validation_summary(epoch, results, args):
         print("B6 target score [no_t1c] (ET+TC)/2={:.6f}".format(score))
     if _specialist_enabled(args) and "all" in results:
         values = results["all"]
-        score = (float(values[_REGION_CHANNELS["et"]]) + float(values[_REGION_CHANNELS["tc"]])) / 2.0
+        selection_metric = getattr(args, "selection_metric", "et_tc_mean")
+        score = _selection_score(values, selection_metric)
         print("3ch specialist:")
         print("  ET: {:.6f}".format(values[_REGION_CHANNELS["et"]]))
         print("  TC: {:.6f}".format(values[_REGION_CHANNELS["tc"]]))
         print("  WT: {:.6f}".format(values[_REGION_CHANNELS["wt"]]))
         print("  mean: {:.6f}".format(float(np.mean(values))))
-        print("ET/TC selection score: {:.6f}".format(score))
+        print("{} selection score: {:.6f}".format(_selection_metric_label(selection_metric), score))
 
 
 def _log_b5_comparison(results, args):
@@ -1203,6 +1237,7 @@ def _save_validation_metrics(epoch, results, args, filename=None):
                 results,
                 include_b6_score=getattr(args, "b6", {}).get("enabled", False),
                 include_selection_score=_specialist_enabled(args),
+                selection_metric=getattr(args, "selection_metric", "et_tc_mean"),
             ),
             stream,
             indent=2,
@@ -1499,9 +1534,10 @@ def run_training(
                             epoch,
                         )
                     if _specialist_enabled(args):
+                        selection_metric = getattr(args, "selection_metric", "et_tc_mean")
                         writer.add_scalar(
-                            "validation/et_tc_selection_score",
-                            (float(val_acc[_REGION_CHANNELS["et"]]) + float(val_acc[_REGION_CHANNELS["tc"]])) / 2.0,
+                            "validation/selection_score",
+                            _selection_score(val_acc, selection_metric),
                             epoch,
                         )
                 if args.config is not None:
@@ -1517,7 +1553,9 @@ def run_training(
                     cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
                     b6_enabled = getattr(args, "b6", {}).get("enabled", False)
                     label = (
-                        "3ch specialist ET/TC"
+                        "3ch specialist {}".format(
+                            _selection_metric_label(getattr(args, "selection_metric", "et_tc_mean"))
+                        )
                         if _specialist_enabled(args)
                         else ("B6 no-T1c ET/TC" if b6_enabled else ("no-T1c" if cross_enabled else ""))
                     )
@@ -1545,7 +1583,10 @@ def run_training(
                             selection_metrics=best_b6_metrics,
                         )
                 if _specialist_enabled(args):
-                    print("Best ET/TC score so far: {:.6f} (epoch {})".format(val_acc_max, best_epoch))
+                    metric_label = _selection_metric_label(
+                        getattr(args, "selection_metric", "et_tc_mean")
+                    )
+                    print("Best {} score so far: {:.6f} (epoch {})".format(metric_label, val_acc_max, best_epoch))
                 elif getattr(args, "b6", {}).get("enabled", False):
                     print("Current best B6 no-T1c ET/TC score: {:.6f} (epoch {})".format(val_acc_max, best_epoch))
                 else:
@@ -1679,24 +1720,33 @@ def run_training(
             specialist_metrics["ET/TC score"] = (
                 specialist_metrics["ET"] + specialist_metrics["TC"]
             ) / 2.0
-            b1_metrics = dict(_B1_NO_T1C_REFERENCE)
-            b1_metrics["ET/TC score"] = (b1_metrics["ET"] + b1_metrics["TC"]) / 2.0
+            selection_metric = getattr(args, "selection_metric", "et_tc_mean")
             print(
-                "Loaded best ET/TC checkpoint: epoch={}, selection_score={:.6f}".format(
-                    best_epoch, float(checkpoint["best_acc"])
+                "Loaded best {} checkpoint: epoch={}, selection_score={:.6f}".format(
+                    _selection_metric_label(selection_metric), best_epoch, float(checkpoint["best_acc"])
                 )
             )
-            print("Metric              B1-weighted    3ch specialist    delta")
-            for name in ("ET", "TC", "WT", "mean", "ET/TC score"):
-                reference = b1_metrics[name]
-                observed = specialist_metrics[name]
-                print(f"{name:<18} {reference:>11.6f}    {observed:>14.6f}    {observed-reference:+.6f}")
-            print("B3-uniform fold-2 no-T1c mean (reference only): 0.549057")
+            excluded_modality = getattr(args, "specialist", {}).get("excluded_modality")
+            if excluded_modality == "t1c":
+                b1_metrics = dict(_B1_NO_T1C_REFERENCE)
+                b1_metrics["ET/TC score"] = (b1_metrics["ET"] + b1_metrics["TC"]) / 2.0
+                print("Metric              B1-weighted    3ch specialist    delta")
+                for name in ("ET", "TC", "WT", "mean", "ET/TC score"):
+                    reference = b1_metrics[name]
+                    observed = specialist_metrics[name]
+                    print(f"{name:<18} {reference:>11.6f}    {observed:>14.6f}    {observed-reference:+.6f}")
+                print("B3-uniform fold-2 no-T1c mean (reference only): 0.549057")
+            else:
+                print(f"3-channel specialist excluding {excluded_modality}:")
+                for name in ("ET", "TC", "WT", "mean", "ET/TC score"):
+                    print(f"  {name}: {specialist_metrics[name]:.6f}")
             _save_validation_metrics(
                 best_epoch,
                 final_results,
                 args,
-                filename="post_training_best_et_tc_checkpoint.json",
+                filename="post_training_{}_checkpoint.json".format(
+                    _primary_checkpoint_filename(args).removesuffix(".pt")
+                ),
             )
 
     print("Training Finished !, Best Accuracy: ", val_acc_max)

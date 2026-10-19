@@ -22,7 +22,6 @@ from monai.transforms import MapTransform, Randomizable
 
 
 _SOURCE_MODALITIES = ("t1n", "t1c", "t2w", "t2f")
-_SPECIALIST_MODALITIES = ("t1n", "t2w", "t2f")
 
 
 class RandETTCAwareCropd(Randomizable, MapTransform):
@@ -117,8 +116,17 @@ class RandETTCAwareCropd(Randomizable, MapTransform):
 def select_input_modalities(files, modalities):
     """Physically remove unrequested MRI files before MONAI builds the image tensor."""
     modalities = tuple(modalities)
-    if modalities != _SPECIALIST_MODALITIES:
-        raise ValueError(f"Specialist channel order must be {_SPECIALIST_MODALITIES}, got {modalities}")
+    if len(modalities) != 3 or len(set(modalities)) != 3:
+        raise ValueError(f"A specialist requires exactly three unique modalities, got {modalities}")
+    unknown = set(modalities) - set(_SOURCE_MODALITIES)
+    if unknown:
+        raise ValueError(f"Unknown specialist modalities: {sorted(unknown)}")
+    excluded = tuple(name for name in _SOURCE_MODALITIES if name not in modalities)
+    expected = tuple(name for name in _SOURCE_MODALITIES if name not in excluded)
+    if len(excluded) != 1 or modalities != expected:
+        raise ValueError(
+            f"Specialist modalities must preserve source order after excluding one channel; got {modalities}"
+        )
     selected = []
     indices = [_SOURCE_MODALITIES.index(name) for name in modalities]
     for item in files:
@@ -133,8 +141,8 @@ def select_input_modalities(files, modalities):
                 )
         new_item = deepcopy(item)
         new_item["image"] = [images[index] for index in indices]
-        if any("-t1c.nii.gz" in path for path in new_item["image"]):
-            raise RuntimeError("T1c remained in a 3-channel specialist sample")
+        if any(f"-{excluded[0]}.nii.gz" in path for path in new_item["image"]):
+            raise RuntimeError(f"Excluded modality {excluded[0]} remained in a specialist sample")
         selected.append(new_item)
     return selected
 
@@ -337,10 +345,10 @@ def get_loader(args):
         train_files = select_input_modalities(train_files, modalities)
         validation_files = select_input_modalities(validation_files, modalities)
         if getattr(args, "rank", 0) == 0:
-            print("3-channel T1c-missing specialist enabled")
-            print("Input modalities: [t1n, t2w, t2f]")
+            print(f"3-channel {specialist['excluded_modality']}-missing specialist enabled")
+            print("Input modalities:", modalities)
             print("Input channels: 3")
-            print("T1c excluded from model input")
+            print(f"{specialist['excluded_modality']} excluded from model input")
     label_transform = _brats_label_transform(getattr(args, "dataset", "brats2021"))
     crop_sampling = getattr(args, "crop_sampling", {"enabled": False})
     if crop_sampling.get("enabled", False):

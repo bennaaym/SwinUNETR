@@ -231,8 +231,13 @@ def main_worker(gpu, args):
     if specialist_enabled:
         if args.in_channels != 3 or args.out_channels != 3:
             raise ValueError("3-channel specialist requires in_channels=3 and out_channels=3")
-        if specialist.get("input_modalities") != ["t1n", "t2w", "t2f"]:
-            raise ValueError("3-channel specialist channel order must be [t1n, t2w, t2f]")
+        source_modalities = ["t1n", "t1c", "t2w", "t2f"]
+        excluded_modality = specialist.get("excluded_modality")
+        expected_modalities = [name for name in source_modalities if name != excluded_modality]
+        if excluded_modality not in source_modalities or specialist.get("input_modalities") != expected_modalities:
+            raise ValueError(
+                f"3-channel specialist excluding {excluded_modality} requires channel order {expected_modalities}"
+            )
         if getattr(args, "missing_modality", {}).get("enabled", False):
             raise ValueError("3-channel specialist must not enable modality dropout")
         # A fresh specialist run must not import weights from another model.

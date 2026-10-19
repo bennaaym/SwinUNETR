@@ -9,10 +9,19 @@ import yaml
 EXPECTED_CHANNEL_ORDER = ["t1n", "t1c", "t2w", "t2f"]
 SPECIALIST_CHANNEL_ORDER = ["t1n", "t2w", "t2f"]
 T1C_MISSING_SPECIALIST = "t1c_missing_3ch_specialist"
+SCRATCH_SPECIALIST_MODALITIES = {
+    "t1n": ["t1c", "t2w", "t2f"],
+    "t1c": SPECIALIST_CHANNEL_ORDER,
+    "t2w": ["t1n", "t1c", "t2f"],
+    "t2f": ["t1n", "t1c", "t2w"],
+}
 T1C_SPECIALIST_ETTC_SAMPLING = "t1c_specialist_ettc_sampling"
 T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE = "t1c_specialist_ettc_sampling_presence"
 SPECIALIST_EXPERIMENTS = {
     T1C_MISSING_SPECIALIST,
+    "t1n_missing_3ch_specialist",
+    "t2w_missing_3ch_specialist",
+    "t2f_missing_3ch_specialist",
     T1C_SPECIALIST_ETTC_SAMPLING,
     T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE,
 }
@@ -702,12 +711,23 @@ def validate_experiment_config(config):
             raise ValueError("3-channel specialist requires fold 2 and seed 12345")
         if config.get("data", {}).get("dataset") != "brats2024":
             raise ValueError("3-channel specialist requires the BraTS 2024 target mapping")
-        if specialist.get("input_modalities") != SPECIALIST_CHANNEL_ORDER:
+        excluded_modality = specialist.get("excluded_modality")
+        expected_modalities = SCRATCH_SPECIALIST_MODALITIES.get(excluded_modality)
+        if expected_modalities is None:
+            raise ValueError("specialist.excluded_modality must be one of t1n, t1c, t2w, or t2f")
+        if specialist.get("input_modalities") != expected_modalities:
             raise ValueError(
-                f"specialist.input_modalities must be exactly {SPECIALIST_CHANNEL_ORDER}"
+                f"specialist.input_modalities must be exactly {expected_modalities} when excluding {excluded_modality}"
             )
-        if specialist.get("excluded_modality") != "t1c":
-            raise ValueError("specialist.excluded_modality must be 't1c'")
+        if not specialist_finetune:
+            expected_experiment_name = f"{excluded_modality}_missing_3ch_specialist"
+            if experiment_name != expected_experiment_name:
+                raise ValueError(
+                    f"Scratch specialist excluding {excluded_modality} requires experiment.name "
+                    f"'{expected_experiment_name}'"
+                )
+        elif excluded_modality != "t1c":
+            raise ValueError("The existing S1/S2 fine-tuning experiments require excluded_modality: t1c")
         expected_scratch = not specialist_finetune
         if specialist.get("initialize_from_scratch") is not expected_scratch:
             raise ValueError(
@@ -808,8 +828,17 @@ def validate_experiment_config(config):
             raise ValueError("3-channel specialist requires checkpoint.save_checkpoint = true")
         if checkpoint.get("selection_condition", "all") != "all":
             raise ValueError("3-channel specialist checkpoint selection condition must be 'all'")
-        if checkpoint.get("selection_metric") != "et_tc_mean":
-            raise ValueError("3-channel specialist checkpoint selection must use (ET + TC) / 2")
+        expected_selection_metric = {
+            "t1c": "et_tc_mean",
+            "t2f": "wt_dice",
+            "t1n": "mean_dice",
+            "t2w": "mean_dice",
+        }[excluded_modality]
+        if checkpoint.get("selection_metric") != expected_selection_metric:
+            raise ValueError(
+                f"Specialist excluding {excluded_modality} requires checkpoint.selection_metric "
+                f"= '{expected_selection_metric}'"
+            )
     if oracle_enabled:
         if architecture != "swinunetr":
             raise ValueError("Oracle evaluation requires model.architecture = 'swinunetr'")
@@ -978,10 +1007,12 @@ def config_to_argparse_defaults(config):
     if "crop_sampling" in config:
         defaults["crop_sampling"] = {"enabled": False, **config["crop_sampling"]}
     if "lesion_presence" in config.get("specialist", {}):
-        defaults["lesion_presence"] = {
-            "enabled": bool(config["specialist"]["lesion_presence"]),
-            "loss_weight": config["specialist"].get("presence_loss_weight", 0.1),
-        }
+        presence_enabled = bool(config["specialist"]["lesion_presence"])
+        defaults["lesion_presence"] = {"enabled": presence_enabled}
+        if presence_enabled:
+            defaults["lesion_presence"]["loss_weight"] = config["specialist"].get(
+                "presence_loss_weight", 0.1
+            )
     if "sampling" in config:
         defaults["sampling"] = dict(config["sampling"])
     if "eval_only" in config:
@@ -1100,7 +1131,17 @@ def log_experiment_config(args):
     enabled = missing.get("enabled", False)
     print("Experiment:", getattr(args, "experiment_name", "baseline"))
     print("Fold:", args.fold)
-    print("Channel order: 0=t1n, 1=t1c, 2=t2w, 3=t2f")
+    specialist = getattr(args, "specialist", {})
+    if specialist.get("enabled", False):
+        print(
+            "Channel order:",
+            ", ".join(
+                f"{index}={name}"
+                for index, name in enumerate(specialist["input_modalities"])
+            ),
+        )
+    else:
+        print("Channel order: 0=t1n, 1=t1c, 2=t2w, 3=t2f")
     print("Missing modality training:", "enabled" if enabled else "disabled")
     sampling = getattr(args, "sampling", {})
     if sampling.get("strategy") == "tumor_aware":
