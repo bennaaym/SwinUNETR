@@ -1,0 +1,801 @@
+"""Model construction shared by training and configurable evaluation."""
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from monai.networks.blocks import PatchEmbed
+from monai.networks.nets import SwinUNETR
+
+
+SWINUNETR = "swinunetr"
+SWINUNETR_B2 = "swinunetr_b2"
+SWINUNETR_B3 = "swinunetr_b3"
+
+# MONAI 1.1.0 SwinUNETR.forward names the output of encoder10 ``dec4`` and
+# passes it directly to decoder5 as the decoder's deepest input.
+DEEPEST_ENCODER_FEATURE_LEVEL = "deepest_encoder"
+DEEPEST_ENCODER_FEATURE_TENSOR = "dec4 (encoder10 output)"
+
+
+def _module_output_channels(module):
+    """Infer a module's output width from its actual final convolution."""
+    convolution_channels = [
+        child.out_channels
+        for child in module.modules()
+        if isinstance(child, (nn.Conv1d, nn.Conv2d, nn.Conv3d))
+    ]
+    if not convolution_channels:
+        raise ValueError("Could not infer the deepest encoder channel count")
+    return convolution_channels[-1]
+
+
+class LesionPresenceSwinUNETR(SwinUNETR):
+    """SwinUNETR with a training-only ET/TC crop-presence classifier."""
+
+    allows_missing_compensation_weights = True
+    compensation_state_prefixes = ("presence_head.",)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        channels = _module_output_channels(self.encoder10)
+        self.presence_feature_channels = channels
+        self.presence_head = nn.Sequential(
+            nn.AdaptiveAvgPool3d(1),
+            nn.Flatten(1),
+            nn.Linear(channels, 128),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(128, 2),
+        )
+
+    def forward(self, x_in, return_presence=False):
+        if not return_presence:
+            return super().forward(x_in)
+        captured = []
+
+        def capture_deep_feature(_module, _inputs, output):
+            captured.append(output)
+
+        handle = self.encoder10.register_forward_hook(capture_deep_feature)
+        try:
+            logits = super().forward(x_in)
+        finally:
+            handle.remove()
+        if len(captured) != 1:
+            raise RuntimeError(f"Expected one deepest encoder feature, captured {len(captured)}")
+        return logits, self.presence_head(captured[0])
+
+
+class DeepFeatureCompensation(nn.Module):
+    """Small shape-preserving residual predictor used only by B4c."""
+
+    def __init__(self, channels, zero_init_output=True):
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv3d(channels, channels, kernel_size=1, bias=False),
+            nn.InstanceNorm3d(channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(channels, channels, kernel_size=1, bias=True),
+        )
+        if zero_init_output:
+            nn.init.zeros_(self.layers[-1].weight)
+            nn.init.zeros_(self.layers[-1].bias)
+
+    def forward(self, feature):
+        return self.layers(feature)
+
+
+class FeatureCompensatedSwinUNETR(SwinUNETR):
+    """B4c student that replaces ``dec4`` by ``dec4 + C(dec4)`` for no-T1c.
+
+    With no modality mask (or any mask other than no-T1c), ``forward`` calls
+    MONAI's stock implementation. Thus legacy model construction and forward
+    contracts remain unchanged, and B4c's non-no-T1c path is stock too.
+    """
+
+    supports_modality_mask = True
+    allows_missing_compensation_weights = True
+
+    def __init__(self, *args, zero_init_output=True, **kwargs):
+        feature_size = kwargs.get("feature_size", 24)
+        super().__init__(*args, **kwargs)
+        self.feature_compensation = DeepFeatureCompensation(
+            feature_size * 16, zero_init_output=zero_init_output
+        )
+
+    @staticmethod
+    def _active_mask(modality_mask, batch_size, device):
+        if modality_mask is None:
+            return torch.zeros(batch_size, dtype=torch.bool, device=device)
+        mask = torch.as_tensor(modality_mask, device=device)
+        if mask.ndim == 1:
+            mask = mask.unsqueeze(0)
+        if mask.ndim != 2 or mask.shape[1] != 4:
+            raise ValueError(f"Expected modality mask [B, 4], got {tuple(mask.shape)}")
+        if mask.shape[0] == 1 and batch_size != 1:
+            mask = mask.expand(batch_size, -1)
+        if mask.shape[0] != batch_size:
+            raise ValueError(
+                f"Modality mask batch size {mask.shape[0]} does not match input batch {batch_size}"
+            )
+        no_t1c = mask.new_tensor([1, 0, 1, 1])
+        return mask.eq(no_t1c).all(dim=1)
+
+    def forward(self, x_in, modality_mask=None, return_compensation=False):
+        active = self._active_mask(modality_mask, x_in.shape[0], x_in.device)
+        if not active.any():
+            logits = super().forward(x_in)
+            if return_compensation:
+                return logits, None
+            return logits
+
+        # MONAI 1.1.0 SwinUNETR.forward verbatim through encoder10.
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+
+        active_indices = torch.nonzero(active, as_tuple=False).flatten()
+        active_feature = dec4.index_select(0, active_indices)
+        active_delta = self.feature_compensation(active_feature)
+        delta_pred = torch.zeros_like(dec4).index_copy(0, active_indices, active_delta)
+        compensated_feature = dec4 + delta_pred
+
+        # B4c's sole architectural change: decoder5 consumes Fcomp, not Fs.
+        dec3 = self.decoder5(compensated_feature, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, enc2)
+        dec0 = self.decoder2(dec1, enc1)
+        out = self.decoder1(dec0, enc0)
+        logits = self.out(out)
+        if not return_compensation:
+            return logits
+        return logits, {
+            "active_mask": active,
+            "student_feature": dec4,
+            "delta_pred": delta_pred,
+            "compensated_feature": compensated_feature,
+            "decoder5_input": compensated_feature,
+        }
+
+
+class MultiScaleFeatureCompensatedSwinUNETR(SwinUNETR):
+    """B5 student with T1c-only residual compensation on the 24/48/96 skips."""
+
+    supports_modality_mask = True
+    allows_missing_compensation_weights = True
+    compensation_state_prefixes = ("comp_24.", "comp_48.", "comp_96.")
+
+    def __init__(self, *args, zero_init_output=True, **kwargs):
+        feature_size = kwargs.get("feature_size", 24)
+        super().__init__(*args, **kwargs)
+        self.comp_24 = DeepFeatureCompensation(feature_size * 2, zero_init_output)
+        self.comp_48 = DeepFeatureCompensation(feature_size, zero_init_output)
+        self.comp_96 = DeepFeatureCompensation(feature_size, zero_init_output)
+
+    @staticmethod
+    def _active_mask(modality_mask, batch_size, device):
+        return FeatureCompensatedSwinUNETR._active_mask(modality_mask, batch_size, device)
+
+    @staticmethod
+    def _compensate(feature, module, active_indices):
+        if active_indices.numel() == feature.shape[0]:
+            active_delta = module(feature)
+            return feature + active_delta, active_delta
+        active_delta = module(feature.index_select(0, active_indices))
+        delta = torch.zeros_like(feature).index_copy(0, active_indices, active_delta)
+        return feature + delta, delta
+
+    def forward(self, x_in, modality_mask=None, return_compensation=False):
+        active = self._active_mask(modality_mask, x_in.shape[0], x_in.device)
+        if not active.any():
+            logits = super().forward(x_in)
+            if return_compensation:
+                return logits, None
+            return logits
+
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+
+        active_indices = torch.nonzero(active, as_tuple=False).flatten()
+        enc2_used, delta_24 = self._compensate(enc2, self.comp_24, active_indices)
+        enc1_used, delta_48 = self._compensate(enc1, self.comp_48, active_indices)
+        enc0_used, delta_96 = self._compensate(enc0, self.comp_96, active_indices)
+
+        dec3 = self.decoder5(dec4, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, enc2_used)
+        dec0 = self.decoder2(dec1, enc1_used)
+        out = self.decoder1(dec0, enc0_used)
+        logits = self.out(out)
+        if not return_compensation:
+            return logits
+        return logits, {
+            "active_mask": active,
+            "student_features": {"24": enc2, "48": enc1, "96": enc0},
+            "delta_preds": {"24": delta_24, "48": delta_48, "96": delta_96},
+            "compensated_features": {"24": enc2_used, "48": enc1_used, "96": enc0_used},
+            "decoder_skips": {"24": enc2_used, "48": enc1_used, "96": enc0_used},
+        }
+
+
+class CrossScaleCompensationStage(nn.Module):
+    """Spatial feature extractor used at one level of the top-down hierarchy."""
+
+    def __init__(self, in_channels, hidden_channels=48):
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv3d(in_channels, hidden_channels, kernel_size=1, bias=False),
+            nn.InstanceNorm3d(hidden_channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(hidden_channels, hidden_channels, kernel_size=3, padding=1, bias=False),
+            nn.InstanceNorm3d(hidden_channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(hidden_channels, hidden_channels, kernel_size=3, padding=1, bias=False),
+            nn.InstanceNorm3d(hidden_channels, affine=True),
+            nn.GELU(),
+        )
+
+    def forward(self, feature):
+        return self.layers(feature)
+
+
+class CrossScaleSpatialCompensator(nn.Module):
+    """Hierarchical H24 -> H48 -> H96 residual predictor."""
+
+    def __init__(self, channels_24=96, channels_48=48, channels_96=48, hidden_channels=48):
+        super().__init__()
+        self.stage24 = CrossScaleCompensationStage(channels_24, hidden_channels)
+        self.stage48 = CrossScaleCompensationStage(hidden_channels + channels_48, hidden_channels)
+        self.stage96 = CrossScaleCompensationStage(hidden_channels + channels_96, hidden_channels)
+        self.head24 = nn.Conv3d(hidden_channels, channels_24, kernel_size=1, bias=True)
+        self.head48 = nn.Conv3d(hidden_channels, channels_48, kernel_size=1, bias=True)
+        self.head96 = nn.Conv3d(hidden_channels, channels_96, kernel_size=1, bias=True)
+        for head in (self.head24, self.head48, self.head96):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def forward(self, feature24, feature48, feature96):
+        hidden24 = self.stage24(feature24)
+        delta24 = self.head24(hidden24)
+        up24 = F.interpolate(hidden24, size=feature48.shape[2:], mode="trilinear", align_corners=False)
+        hidden48 = self.stage48(torch.cat((up24, feature48), dim=1))
+        delta48 = self.head48(hidden48)
+        del up24
+        up48 = F.interpolate(hidden48, size=feature96.shape[2:], mode="trilinear", align_corners=False)
+        hidden96 = self.stage96(torch.cat((up48, feature96), dim=1))
+        delta96 = self.head96(hidden96)
+        del up48
+        return {
+            "hidden_features": {"24": hidden24, "48": hidden48, "96": hidden96},
+            "delta_preds": {"24": delta24, "48": delta48, "96": delta96},
+        }
+
+
+class FrozenCrossScaleCompensatedSwinUNETR(SwinUNETR):
+    """Frozen B1 backbone with exact-no-T1c hierarchical spatial compensation."""
+
+    supports_modality_mask = True
+    allows_missing_compensation_weights = True
+    compensation_state_prefixes = ("cross_scale_compensator.",)
+
+    def __init__(self, *args, hidden_channels=48, **kwargs):
+        feature_size = kwargs.get("feature_size", 24)
+        super().__init__(*args, **kwargs)
+        self.cross_scale_compensator = CrossScaleSpatialCompensator(
+            channels_24=feature_size * 2,
+            channels_48=feature_size,
+            channels_96=feature_size,
+            hidden_channels=hidden_channels,
+        )
+
+    @staticmethod
+    def _active_mask(modality_mask, batch_size, device):
+        return FeatureCompensatedSwinUNETR._active_mask(modality_mask, batch_size, device)
+
+    def freeze_backbone(self):
+        """Freeze every original B1 tensor and leave only the new compensator trainable."""
+        self.requires_grad_(False)
+        self.cross_scale_compensator.requires_grad_(True)
+
+    def train(self, mode=True):
+        """Keep the frozen B1 network in eval mode while training the new branch."""
+        super().train(False)
+        self.cross_scale_compensator.train(mode)
+        return self
+
+    def forward(self, x_in, modality_mask=None, return_compensation=False):
+        active = self._active_mask(modality_mask, x_in.shape[0], x_in.device)
+        if not active.any():
+            logits = super().forward(x_in)
+            return (logits, None) if return_compensation else logits
+
+        # Do not use no_grad here: segmentation gradients must traverse the
+        # frozen decoder back to the compensated skip tensors.
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+
+        active_indices = torch.nonzero(active, as_tuple=False).flatten()
+        selected = {
+            "24": enc2.index_select(0, active_indices),
+            "48": enc1.index_select(0, active_indices),
+            "96": enc0.index_select(0, active_indices),
+        }
+        predicted = self.cross_scale_compensator(selected["24"], selected["48"], selected["96"])
+        all_features = {"24": enc2, "48": enc1, "96": enc0}
+        compensated = {}
+        full_deltas = {}
+        for scale in ("24", "48", "96"):
+            delta = predicted["delta_preds"][scale]
+            if active_indices.numel() == x_in.shape[0]:
+                full_delta = delta
+            else:
+                full_delta = torch.zeros_like(all_features[scale]).index_copy(0, active_indices, delta)
+            full_deltas[scale] = full_delta
+            compensated[scale] = all_features[scale] + full_delta
+
+        dec3 = self.decoder5(dec4, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, compensated["24"])
+        dec0 = self.decoder2(dec1, compensated["48"])
+        out = self.decoder1(dec0, compensated["96"])
+        logits = self.out(out)
+        if not return_compensation:
+            return logits
+        return logits, {
+            "active_mask": active,
+            "student_features": all_features,
+            "delta_preds": full_deltas,
+            "compensated_features": compensated,
+            "decoder_skips": compensated,
+            "hidden_features": predicted["hidden_features"],
+        }
+
+
+class T1cResidualCorrectionHead(nn.Module):
+    """B6a spatial logit correction head for TC and ET."""
+
+    def __init__(self, in_channels=48, hidden_channels=(32, 32, 16)):
+        super().__init__()
+        channels = (in_channels, *hidden_channels)
+        layers = []
+        for input_channels, output_channels in zip(channels, channels[1:]):
+            layers.extend(
+                (
+                    nn.Conv3d(input_channels, output_channels, kernel_size=3, padding=1),
+                    nn.InstanceNorm3d(output_channels),
+                    nn.GELU(),
+                )
+            )
+        self.features = nn.Sequential(*layers)
+        self.out = nn.Conv3d(hidden_channels[-1], 2, kernel_size=1)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, feature):
+        return self.out(self.features(feature))
+
+
+class FrozenT1cResidualHeadSwinUNETR(SwinUNETR):
+    """Frozen B1 with an exact-no-T1c TC/ET logit residual branch."""
+
+    supports_modality_mask = True
+    allows_missing_compensation_weights = True
+    compensation_state_prefixes = ("correction_head.",)
+
+    def __init__(self, *args, hidden_channels=(32, 32, 16), **kwargs):
+        feature_size = kwargs.get("feature_size", 48)
+        super().__init__(*args, **kwargs)
+        self.correction_head = T1cResidualCorrectionHead(feature_size, tuple(hidden_channels))
+
+    @staticmethod
+    def _active_mask(modality_mask, batch_size, device):
+        return FeatureCompensatedSwinUNETR._active_mask(modality_mask, batch_size, device)
+
+    def freeze_backbone(self):
+        self.requires_grad_(False)
+        self.correction_head.requires_grad_(True)
+
+    def train(self, mode=True):
+        super().train(False)
+        self.correction_head.train(mode)
+        return self
+
+    def forward(self, x_in, modality_mask=None, return_correction=False):
+        active = self._active_mask(modality_mask, x_in.shape[0], x_in.device)
+        if not active.any():
+            logits = super().forward(x_in)
+            return (logits, None) if return_correction else logits
+
+        # MONAI 1.1.0 SwinUNETR.forward: encoder1(x_in) is enc0, the
+        # [B, feature_size, 96, 96, 96] full-resolution decoder skip.
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+        dec3 = self.decoder5(dec4, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, enc2)
+        dec0 = self.decoder2(dec1, enc1)
+        out = self.decoder1(dec0, enc0)
+        base_logits = self.out(out)
+
+        active_indices = torch.nonzero(active, as_tuple=False).flatten()
+        active_delta = self.correction_head(enc0.index_select(0, active_indices))
+        delta = torch.zeros(
+            (x_in.shape[0], 2, *base_logits.shape[2:]),
+            dtype=base_logits.dtype,
+            device=base_logits.device,
+        ).index_copy(0, active_indices, active_delta)
+        # Repository convention is [TC, WT, ET]. WT is passed through directly.
+        logits = torch.cat(
+            (
+                base_logits[:, 0:1] + delta[:, 0:1],
+                base_logits[:, 1:2],
+                base_logits[:, 2:3] + delta[:, 1:2],
+            ),
+            dim=1,
+        )
+        if not return_correction:
+            return logits
+        return logits, {
+            "active_mask": active,
+            "feature_96": enc0,
+            "base_logits": base_logits,
+            "delta_logits": delta,
+        }
+
+
+class ModalitySpecificPatchEmbed(nn.Module):
+    """Four independent MONAI patch embeddings followed by fixed concatenation."""
+
+    def __init__(self, patch_size, feature_size, num_modalities=4, spatial_dims=3, norm_layer=None):
+        super().__init__()
+        if feature_size % num_modalities != 0:
+            raise ValueError(
+                f"feature_size ({feature_size}) must be divisible by num_modalities ({num_modalities})"
+            )
+        self.num_modalities = num_modalities
+        self.per_modality_feature_size = feature_size // num_modalities
+        self.patch_size = tuple(patch_size)
+        self.embeddings = nn.ModuleList(
+            [
+                PatchEmbed(
+                    patch_size=self.patch_size,
+                    in_chans=1,
+                    embed_dim=self.per_modality_feature_size,
+                    norm_layer=norm_layer,
+                    spatial_dims=spatial_dims,
+                )
+                for _ in range(num_modalities)
+            ]
+        )
+        self._modality_mask = None
+
+    def set_modality_mask(self, modality_mask):
+        self._modality_mask = modality_mask
+
+    def _broadcast_mask(self, x):
+        if self._modality_mask is None:
+            return x.new_ones((x.shape[0], self.num_modalities, *([1] * (x.ndim - 2))))
+        mask = torch.as_tensor(self._modality_mask, device=x.device, dtype=x.dtype)
+        if mask.ndim == 1:
+            mask = mask.unsqueeze(0)
+        if mask.ndim > 2:
+            mask = mask.reshape(mask.shape[0], mask.shape[1])
+        if mask.ndim != 2 or mask.shape[1] != self.num_modalities:
+            raise ValueError(
+                f"Expected modality mask [B, {self.num_modalities}], got {tuple(mask.shape)}"
+            )
+        if mask.shape[0] == 1 and x.shape[0] != 1:
+            mask = mask.expand(x.shape[0], -1)
+        if mask.shape[0] != x.shape[0]:
+            raise ValueError(f"Modality mask batch size {mask.shape[0]} does not match input batch {x.shape[0]}")
+        return mask.view(mask.shape[0], self.num_modalities, *([1] * (x.ndim - 2)))
+
+    def forward(self, x):
+        if x.ndim not in (4, 5) or x.shape[1] != self.num_modalities:
+            raise ValueError(
+                f"Expected input [B, {self.num_modalities}, ...], got {tuple(x.shape)}"
+            )
+        mask = self._broadcast_mask(x)
+        features = []
+        for index, embedding in enumerate(self.embeddings):
+            feature = embedding(x[:, index : index + 1])
+            feature = feature * mask[:, index : index + 1]
+            features.append(feature)
+        return torch.cat(features, dim=1)
+
+
+class ModalitySpecificSwinUNETR(SwinUNETR):
+    """B2 SwinUNETR with modality-specific input embeddings and fixed fusion."""
+
+    supports_modality_mask = True
+
+    def __init__(self, *args, **kwargs):
+        in_channels = kwargs.get("in_channels")
+        feature_size = kwargs.get("feature_size", 24)
+        spatial_dims = kwargs.get("spatial_dims", 3)
+        if in_channels != 4:
+            raise ValueError("swinunetr_b2 requires in_channels=4")
+        if feature_size % in_channels != 0:
+            raise ValueError(f"feature_size ({feature_size}) must be divisible by in_channels ({in_channels})")
+        super().__init__(*args, **kwargs)
+        original = self.swinViT.patch_embed
+        norm_layer = type(original.norm) if original.norm is not None else None
+        self.swinViT.patch_embed = ModalitySpecificPatchEmbed(
+            patch_size=original.patch_size,
+            feature_size=feature_size,
+            num_modalities=in_channels,
+            spatial_dims=spatial_dims,
+            norm_layer=norm_layer,
+        )
+
+    def forward(self, x_in, modality_mask=None):
+        patch_embed = self.swinViT.patch_embed
+        patch_embed.set_modality_mask(modality_mask)
+        try:
+            return super().forward(x_in)
+        finally:
+            patch_embed.set_modality_mask(None)
+
+
+class ExpertFusionBlock(nn.Module):
+    """Shape-preserving residual 3D expert at the patch-embedding level."""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv3d(channels, channels, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.InstanceNorm3d(channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(channels, channels, kernel_size=3, stride=1, padding=1, bias=False),
+        )
+
+    def forward(self, x):
+        return x + self.block(x)
+
+
+class ExpertFusionPatchEmbed(ModalitySpecificPatchEmbed):
+    """B2 modality embeddings followed by uniform or mask-conditioned experts."""
+
+    SUPPORTED_FUSION_MODES = ("uniform", "learned")
+
+    def __init__(
+        self,
+        patch_size,
+        feature_size,
+        num_modalities=4,
+        spatial_dims=3,
+        norm_layer=None,
+        num_experts=4,
+        fusion_mode="learned",
+        gate_hidden_dim=16,
+    ):
+        super().__init__(
+            patch_size=patch_size,
+            feature_size=feature_size,
+            num_modalities=num_modalities,
+            spatial_dims=spatial_dims,
+            norm_layer=norm_layer,
+        )
+        if spatial_dims != 3:
+            raise ValueError("swinunetr_b3 expert fusion requires spatial_dims=3")
+        if isinstance(num_experts, bool) or not isinstance(num_experts, int) or num_experts < 1:
+            raise ValueError("b3.num_experts must be a positive integer")
+        if fusion_mode not in self.SUPPORTED_FUSION_MODES:
+            raise ValueError(
+                f"Unsupported b3.fusion_mode '{fusion_mode}'; expected one of {self.SUPPORTED_FUSION_MODES}"
+            )
+        if isinstance(gate_hidden_dim, bool) or not isinstance(gate_hidden_dim, int) or gate_hidden_dim < 1:
+            raise ValueError("b3.gate_hidden_dim must be a positive integer")
+
+        self.num_experts = num_experts
+        self.fusion_mode = fusion_mode
+        self.experts = nn.ModuleList([ExpertFusionBlock(feature_size) for _ in range(num_experts)])
+        self.gate = None
+        if fusion_mode == "learned":
+            self.gate = nn.Sequential(
+                nn.Linear(num_modalities, gate_hidden_dim),
+                nn.GELU(),
+                nn.Linear(gate_hidden_dim, num_experts),
+            )
+
+    def fusion_weights(self, x):
+        """Return per-sample expert weights with shape [B, K]."""
+        if self.fusion_mode == "uniform":
+            return x.new_full((x.shape[0], self.num_experts), 1.0 / self.num_experts)
+        mask = self._broadcast_mask(x).reshape(x.shape[0], self.num_modalities)
+        return torch.softmax(self.gate(mask), dim=-1)
+
+    def forward(self, x):
+        fused_modalities = super().forward(x)
+        expert_outputs = torch.stack([expert(fused_modalities) for expert in self.experts], dim=1)
+        weights = self.fusion_weights(x)
+        broadcast_shape = (x.shape[0], self.num_experts) + (1,) * (expert_outputs.ndim - 2)
+        return torch.sum(expert_outputs * weights.view(broadcast_shape), dim=1)
+
+
+class AdaptiveExpertSwinUNETR(SwinUNETR):
+    """B3 SwinUNETR: exact B2 embeddings plus configurable expert fusion."""
+
+    supports_modality_mask = True
+
+    def __init__(self, *args, b3=None, **kwargs):
+        in_channels = kwargs.get("in_channels")
+        feature_size = kwargs.get("feature_size", 24)
+        spatial_dims = kwargs.get("spatial_dims", 3)
+        if in_channels != 4:
+            raise ValueError("swinunetr_b3 requires in_channels=4")
+        if feature_size % in_channels != 0:
+            raise ValueError(f"feature_size ({feature_size}) must be divisible by in_channels ({in_channels})")
+        if not isinstance(b3, dict):
+            raise ValueError("swinunetr_b3 requires a b3 configuration mapping")
+        super().__init__(*args, **kwargs)
+        original = self.swinViT.patch_embed
+        norm_layer = type(original.norm) if original.norm is not None else None
+        self.swinViT.patch_embed = ExpertFusionPatchEmbed(
+            patch_size=original.patch_size,
+            feature_size=feature_size,
+            num_modalities=in_channels,
+            spatial_dims=spatial_dims,
+            norm_layer=norm_layer,
+            num_experts=b3.get("num_experts", 4),
+            fusion_mode=b3.get("fusion_mode", "learned"),
+            gate_hidden_dim=b3.get("gate_hidden_dim", 16),
+        )
+
+    def forward(self, x_in, modality_mask=None):
+        patch_embed = self.swinViT.patch_embed
+        patch_embed.set_modality_mask(modality_mask)
+        try:
+            return super().forward(x_in)
+        finally:
+            patch_embed.set_modality_mask(None)
+
+
+def build_model(
+    args,
+    use_checkpoint=None,
+    feature_compensation=None,
+    multi_scale_compensation=None,
+    cross_scale_compensation=None,
+    b6=None,
+):
+    """Build the configured architecture without changing the stock default."""
+    architecture = getattr(args, "architecture", SWINUNETR)
+    model_class = {
+        SWINUNETR: SwinUNETR,
+        SWINUNETR_B2: ModalitySpecificSwinUNETR,
+        SWINUNETR_B3: AdaptiveExpertSwinUNETR,
+    }.get(architecture)
+    if model_class is None:
+        raise ValueError(f"Unsupported model architecture: {architecture}")
+    compensation_config = getattr(args, "feature_compensation", {"enabled": False})
+    compensation_enabled = compensation_config.get("enabled", False)
+    if feature_compensation is not None:
+        compensation_enabled = feature_compensation
+    multi_config = getattr(args, "multi_scale_compensation", {"enabled": False})
+    multi_enabled = multi_config.get("enabled", False)
+    if multi_scale_compensation is not None:
+        multi_enabled = multi_scale_compensation
+    cross_config = getattr(args, "cross_scale_compensation", {"enabled": False})
+    cross_enabled = cross_config.get("enabled", False)
+    if cross_scale_compensation is not None:
+        cross_enabled = cross_scale_compensation
+    b6_config = getattr(args, "b6", {"enabled": False})
+    b6_enabled = b6_config.get("enabled", False) if b6 is None else b6
+    presence_config = getattr(args, "lesion_presence", {"enabled": False})
+    presence_enabled = presence_config.get("enabled", False)
+    if sum(bool(value) for value in (compensation_enabled, multi_enabled, cross_enabled, b6_enabled)) > 1:
+        raise ValueError("B4c, B5, frozen cross-scale compensation, and B6a are mutually exclusive")
+    if compensation_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("Feature compensation requires architecture='swinunetr'")
+        model_class = FeatureCompensatedSwinUNETR
+    if multi_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("B5 multi-scale compensation requires architecture='swinunetr'")
+        model_class = MultiScaleFeatureCompensatedSwinUNETR
+    if cross_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("Cross-scale compensation requires architecture='swinunetr'")
+        model_class = FrozenCrossScaleCompensatedSwinUNETR
+    if b6_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("B6a requires architecture='swinunetr'")
+        model_class = FrozenT1cResidualHeadSwinUNETR
+    if presence_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("Lesion presence requires architecture='swinunetr'")
+        if any((compensation_enabled, multi_enabled, cross_enabled, b6_enabled)):
+            raise ValueError("Lesion presence cannot be combined with compensation or B6")
+        model_class = LesionPresenceSwinUNETR
+    model_kwargs = dict(
+        img_size=(args.roi_x, args.roi_y, args.roi_z),
+        in_channels=args.in_channels,
+        out_channels=args.out_channels,
+        feature_size=args.feature_size,
+        use_checkpoint=args.use_checkpoint if use_checkpoint is None else use_checkpoint,
+    )
+    if architecture == SWINUNETR_B3:
+        model_kwargs["b3"] = getattr(args, "b3", None)
+    if compensation_enabled:
+        model_kwargs["zero_init_output"] = compensation_config.get("zero_init_output", True)
+    if multi_enabled:
+        model_kwargs["zero_init_output"] = multi_config.get("zero_init_output", True)
+    if cross_enabled:
+        model_kwargs["hidden_channels"] = cross_config.get("hidden_channels", 48)
+    if b6_enabled:
+        model_kwargs["hidden_channels"] = b6_config.get("hidden_channels", [32, 32, 16])
+    return model_class(**model_kwargs)
+
+
+def supports_modality_mask(model):
+    """Return whether a possibly DDP-wrapped model accepts an availability mask."""
+    unwrapped = model.module if hasattr(model, "module") else model
+    return bool(getattr(unwrapped, "supports_modality_mask", False))
+
+
+def forward_with_deepest_feature(model, inputs, modality_mask=None):
+    """Return normal logits and MONAI SwinUNETR's ``dec4`` bottleneck tensor.
+
+    A short-lived hook avoids changing the model class, state dict, or normal
+    forward contract used by B0--B4a.  ``encoder10`` consumes
+    ``hidden_states_out[4]`` and its output is the first argument to
+    ``decoder5``, so this is the deepest encoded representation immediately
+    before decoder reconstruction.
+    """
+    unwrapped = model.module if hasattr(model, "module") else model
+    if not hasattr(unwrapped, "encoder10"):
+        raise TypeError("Deepest-feature extraction requires a MONAI-style SwinUNETR with encoder10")
+    captured = []
+
+    def capture_dec4(_module, _inputs, output):
+        captured.append(output)
+
+    handle = unwrapped.encoder10.register_forward_hook(capture_dec4)
+    try:
+        if supports_modality_mask(model) and modality_mask is not None:
+            logits = model(inputs, modality_mask=modality_mask)
+        else:
+            logits = model(inputs)
+    finally:
+        handle.remove()
+    if len(captured) != 1:
+        raise RuntimeError(f"Expected one encoder10 feature tensor, captured {len(captured)}")
+    return logits, captured[0]
+
+
+def forward_with_high_resolution_features(model, inputs):
+    """Return logits plus encoder skip features at 24, 48, and 96 resolution."""
+    unwrapped = model.module if hasattr(model, "module") else model
+    modules = {"96": unwrapped.encoder1, "48": unwrapped.encoder2, "24": unwrapped.encoder3}
+    captured = {}
+    handles = [
+        module.register_forward_hook(
+            lambda _module, _inputs, output, scale=scale: captured.__setitem__(scale, output)
+        )
+        for scale, module in modules.items()
+    ]
+    try:
+        logits = model(inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+    if set(captured) != set(modules):
+        raise RuntimeError("Failed to capture all B5 teacher features")
+    return logits, captured

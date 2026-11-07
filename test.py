@@ -17,6 +17,7 @@ import nibabel as nib
 import numpy as np
 import torch
 from utils.data_utils import get_loader
+from utils.checkpoint import load_checkpoint_file
 
 from monai.inferers import sliding_window_inference
 from monai.networks.nets import SwinUNETR
@@ -78,7 +79,7 @@ def main():
         dropout_path_rate=0.0,
         use_checkpoint=args.use_checkpoint,
     )
-    model_dict = torch.load(pretrained_pth)["state_dict"]
+    model_dict = load_checkpoint_file(pretrained_pth)["state_dict"]
     model.load_state_dict(model_dict)
     model.eval()
     model.to(device)

@@ -10,7 +10,10 @@
 # limitations under the License.
 
 import argparse
+import atexit
 import os
+import random
+import sys
 from functools import partial
 
 import numpy as np
@@ -20,18 +23,91 @@ import torch.multiprocessing as mp
 import torch.nn.parallel
 import torch.utils.data.distributed
 from optimizers.lr_scheduler import LinearWarmupCosineAnnealingLR
+from torch.cuda.amp import GradScaler
 from trainer import run_training
+from models import (
+    DEEPEST_ENCODER_FEATURE_LEVEL,
+    DEEPEST_ENCODER_FEATURE_TENSOR,
+    SWINUNETR,
+    SWINUNETR_B2,
+    SWINUNETR_B3,
+    build_model,
+)
+from utils.checkpoint import load_checkpoint_file, load_model_weights, load_training_checkpoint
 from utils.data_utils import get_loader
+from utils.config import (
+    config_to_argparse_defaults,
+    load_experiment_config,
+    log_experiment_config,
+    save_resolved_config,
+)
 
 from monai.inferers import sliding_window_inference
 from monai.losses import DiceLoss
 from monai.metrics import DiceMetric
-from monai.networks.nets import SwinUNETR
 from monai.transforms import Activations, AsDiscrete, Compose
 from monai.utils.enums import MetricReduction
 
+
+class _TeeStream:
+    """Mirror a text stream to both the console and the run log."""
+
+    def __init__(self, console, log_file):
+        self.console = console
+        self.log_file = log_file
+
+    def write(self, text):
+        self.console.write(text)
+        self.log_file.write(text)
+        return len(text)
+
+    def flush(self):
+        self.console.flush()
+        self.log_file.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.console, name)
+
+
+def _enable_run_logging(args):
+    """Tee rank-zero stdout/stderr to ``<logdir>/training.log``."""
+    if args.rank != 0:
+        return None
+    os.makedirs(args.logdir, exist_ok=True)
+    path = os.path.join(args.logdir, "training.log")
+    append = args.resume is not None or args.eval_only
+    log_file = open(path, "a" if append else "w", encoding="utf-8", buffering=1)
+    original_stdout, original_stderr = sys.stdout, sys.stderr
+    sys.stdout = _TeeStream(original_stdout, log_file)
+    sys.stderr = _TeeStream(original_stderr, log_file)
+
+    def close_log():
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except (AttributeError, ValueError):
+                pass
+        if not log_file.closed:
+            log_file.close()
+
+    atexit.register(close_log)
+    print("Console logging:", path, "(append)" if append else "(new file)")
+    return path
+
 parser = argparse.ArgumentParser(description="Swin UNETR segmentation pipeline for BRATS Challenge")
-parser.add_argument("--checkpoint", default=None, help="start training from saved checkpoint")
+parser.add_argument("--config", default=None, type=str, help="YAML experiment configuration")
+parser.add_argument("--seed", default=None, type=int, help="random seed (normally supplied by YAML)")
+parser.add_argument(
+    "--checkpoint",
+    default=None,
+    help="load a legacy/model-only checkpoint (does not restore optimizer or scheduler state)",
+)
+parser.add_argument(
+    "--resume",
+    default=None,
+    type=str,
+    help="resume all training state from a checkpoint_latest.pt file",
+)
 parser.add_argument("--logdir", default="test", type=str, help="directory to save the tensorboard logs")
 parser.add_argument("--fold", default=0, type=int, help="data fold")
 parser.add_argument("--pretrained_model_name", default="model.pt", type=str, help="pretrained model name")
@@ -55,6 +131,12 @@ parser.add_argument("--dist-backend", default="nccl", type=str, help="distribute
 parser.add_argument("--norm_name", default="instance", type=str, help="normalization name")
 parser.add_argument("--workers", default=8, type=int, help="number of workers")
 parser.add_argument("--feature_size", default=48, type=int, help="feature size")
+parser.add_argument(
+    "--architecture",
+    default=SWINUNETR,
+    choices=[SWINUNETR, SWINUNETR_B2, SWINUNETR_B3],
+    help="model architecture",
+)
 parser.add_argument("--in_channels", default=4, type=int, help="number of input channels")
 parser.add_argument("--out_channels", default=3, type=int, help="number of output channels")
 parser.add_argument("--cache_dataset", action="store_true", help="use monai Dataset class")
@@ -97,7 +179,7 @@ parser.add_argument(
     help="BraTS dataset version — controls label-to-channel mapping. "
          "brats2021: ET=label4 (original). "
          "brats2023: ET=label3. "
-         "brats2024: ET=label3, RC=label4 (RC included in WT).",
+         "brats2024: ET=label3, RC=label4 (RC excluded from TC/WT/ET).",
 )
 parser.add_argument(
     "--drop_channel",
@@ -114,9 +196,25 @@ parser.add_argument(
 
 
 def main():
+    config_args, _ = parser.parse_known_args()
+    if config_args.config is not None:
+        config = load_experiment_config(config_args.config)
+        parser.set_defaults(**config_to_argparse_defaults(config))
     args = parser.parse_args()
     args.amp = not args.noamp
     args.logdir = "./runs/" + args.logdir
+    finetune = getattr(args, "finetune", {"enabled": False})
+    if args.resume is not None and (args.checkpoint is not None or args.resume_ckpt):
+        parser.error("--resume cannot be combined with --checkpoint or --resume_ckpt")
+    if finetune.get("enabled", False) and (
+        args.resume_ckpt or (args.checkpoint is not None and not args.eval_only)
+    ):
+        parser.error(
+            "finetune initialization cannot be combined with legacy checkpoint loading "
+            "except for --eval_only"
+        )
+    if args.resume is not None and args.eval_only:
+        parser.error("--resume is for continuing training; use --checkpoint for --eval_only")
     if args.distributed:
         args.ngpus_per_node = torch.cuda.device_count()
         print("Found total gpus", args.ngpus_per_node)
@@ -127,6 +225,26 @@ def main():
 
 
 def main_worker(gpu, args):
+    finetune = getattr(args, "finetune", {"enabled": False})
+    specialist = getattr(args, "specialist", {"enabled": False})
+    specialist_enabled = specialist.get("enabled", False)
+    if specialist_enabled:
+        if args.in_channels != 3 or args.out_channels != 3:
+            raise ValueError("3-channel specialist requires in_channels=3 and out_channels=3")
+        source_modalities = ["t1n", "t1c", "t2w", "t2f"]
+        excluded_modality = specialist.get("excluded_modality")
+        expected_modalities = [name for name in source_modalities if name != excluded_modality]
+        if excluded_modality not in source_modalities or specialist.get("input_modalities") != expected_modalities:
+            raise ValueError(
+                f"3-channel specialist excluding {excluded_modality} requires channel order {expected_modalities}"
+            )
+        if getattr(args, "missing_modality", {}).get("enabled", False):
+            raise ValueError("3-channel specialist must not enable modality dropout")
+        # A fresh specialist run must not import weights from another model.
+        # ``--resume`` is different: it restores this experiment's own full
+        # training state, whose identity is checked by load_training_checkpoint.
+        if not args.eval_only and (args.checkpoint is not None or args.resume_ckpt):
+            raise ValueError("3-channel specialist training must initialize from scratch")
     if args.distributed:
         torch.multiprocessing.set_start_method("fork", force=True)
     np.set_printoptions(formatter={"float": "{: 0.3f}".format}, suppress=True)
@@ -136,7 +254,15 @@ def main_worker(gpu, args):
         dist.init_process_group(
             backend=args.dist_backend, init_method=args.dist_url, world_size=args.world_size, rank=args.rank
         )
+    _enable_run_logging(args)
+    if args.seed is not None:
+        process_seed = args.seed + (args.rank if args.distributed else 0)
+        random.seed(process_seed)
+        np.random.seed(process_seed)
+        torch.manual_seed(process_seed)
     torch.cuda.set_device(args.gpu)
+    if args.seed is not None:
+        torch.cuda.manual_seed_all(process_seed)
     torch.backends.cudnn.benchmark = True
     args.test_mode = False
     if args.drop_channel >= 0 and args.drop_channel >= args.in_channels:
@@ -144,25 +270,70 @@ def main_worker(gpu, args):
     loader = get_loader(args)
     print(args.rank, " gpu", args.gpu)
     if args.rank == 0:
+        log_experiment_config(args)
+        if args.config is not None:
+            save_resolved_config(args)
         print("Batch size is:", args.batch_size, "epochs", args.max_epochs)
     inf_size = [args.roi_x, args.roi_y, args.roi_z]
     pretrained_dir = args.pretrained_dir
     model_name = args.pretrained_model_name
     pretrained_pth = os.path.join(pretrained_dir, model_name)
 
-    model = SwinUNETR(
-        img_size=(args.roi_x, args.roi_y, args.roi_z),
-        in_channels=args.in_channels,
-        out_channels=args.out_channels,
-        feature_size=args.feature_size,
-        use_checkpoint=args.use_checkpoint,
-    )
+    model = build_model(args)
+    if specialist_enabled and model.swinViT.patch_embed.proj.in_channels != 3:
+        raise RuntimeError("Constructed specialist model does not have a three-channel patch embedding")
+    teacher = None
 
-    if args.eval_only and not args.resume_ckpt and args.checkpoint is None:
+    oracle_config = getattr(args, "oracle_evaluation", {"enabled": False})
+    if oracle_config.get("enabled", False):
+        if not args.eval_only:
+            raise AssertionError("Oracle evaluation is an evaluation-only diagnostic.")
+        if args.distributed:
+            raise ValueError("Oracle evaluation currently requires a single process/GPU")
+        student_checkpoint = load_model_weights(
+            oracle_config["student_checkpoint"], model, fold=args.fold, role="oracle student"
+        )
+        saved_student_state = student_checkpoint.get(
+            "state_dict", student_checkpoint.get("model_state_dict", {})
+        )
+        saved_student_keys = {
+            key.removeprefix("module.").removeprefix("backbone.")
+            for key in saved_student_state
+        }
+        if saved_student_keys != set(model.state_dict()):
+            raise RuntimeError("Oracle student checkpoint does not exactly match the model state_dict")
+        compensation_enabled = getattr(args, "feature_compensation", {}).get("enabled", False)
+        if args.feature_size == 48 and compensation_enabled:
+            parameter_count = sum(parameter.numel() for parameter in model.parameters())
+            if parameter_count != 63_373_893:
+                raise RuntimeError(f"Unexpected B4c parameter count: {parameter_count}")
+        model.cuda(args.gpu)
+        teacher_modes = set(oracle_config["modes"]) - {"no_comp", "learned_comp"}
+        localization_enabled = oracle_config.get("localization", {}).get("enabled", False)
+        if teacher_modes or localization_enabled:
+            teacher = build_model(args, use_checkpoint=False, feature_compensation=False, multi_scale_compensation=False)
+            load_model_weights(
+                oracle_config["teacher_checkpoint"], teacher, fold=args.fold, role="B0 oracle teacher"
+            )
+            teacher.requires_grad_(False)
+            teacher.eval()
+            teacher.cuda(args.gpu)
+        post_sigmoid = Activations(sigmoid=True)
+        post_pred = AsDiscrete(argmax=False, threshold=0.5)
+        dice_acc = DiceMetric(
+            include_background=True, reduction=MetricReduction.MEAN_BATCH, get_not_nans=True
+        )
+        from oracle_evaluator import run_oracle_evaluation
+
+        return run_oracle_evaluation(
+            model, teacher, loader[1], dice_acc, args, post_sigmoid, post_pred
+        )
+
+    if args.eval_only and not args.resume_ckpt and args.checkpoint is None and not finetune.get("enabled", False):
         raise ValueError("--eval_only requires weights: set --resume_ckpt (and --pretrained_dir/--pretrained_model_name) or --checkpoint")
 
     if args.resume_ckpt:
-        model_dict = torch.load(pretrained_pth)["state_dict"]
+        model_dict = load_checkpoint_file(pretrained_pth)["state_dict"]
         model.load_state_dict(model_dict)
         print("Using pretrained weights")
 
@@ -173,7 +344,7 @@ def main_worker(gpu, args):
     else:
         dice_loss = DiceLoss(to_onehot_y=False, sigmoid=True)
     post_sigmoid = Activations(sigmoid=True)
-    post_pred = AsDiscrete(argmax=False, logit_thresh=0.5)
+    post_pred = AsDiscrete(argmax=False, threshold=0.5)
     dice_acc = DiceMetric(include_background=True, reduction=MetricReduction.MEAN_BATCH, get_not_nans=True)
     model_inferer = partial(
         sliding_window_inference,
@@ -184,12 +355,86 @@ def main_worker(gpu, args):
     )
     pytorch_total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print("Total parameters count", pytorch_total_params)
+    if specialist_enabled and not args.eval_only:
+        initialization = (
+            "resume full training state"
+            if args.resume is not None
+            else ("epoch-279 specialist checkpoint" if finetune.get("enabled", False) else "from scratch")
+        )
+        print("Model initialization:", initialization)
+        print("Modality dropout: disabled")
+        print("Teacher/KD/compensation/B6: disabled")
 
-    best_acc = 0
     start_epoch = 0
+    resumed_best_acc = None
+    resumed_best_epoch = None
+
+    b6_config = getattr(args, "b6", {"enabled": False})
+    if b6_config.get("enabled", False) and args.resume is None and args.checkpoint is None:
+        load_model_weights(
+            b6_config["checkpoint"], model, fold=args.fold, role="B6a frozen B1-weighted backbone"
+        )
+
+    if finetune.get("enabled", False) and args.resume is None and args.checkpoint is None:
+        initialization_checkpoint = load_model_weights(
+            finetune["checkpoint"], model, fold=args.fold, role="fine-tuning student"
+        )
+        if specialist_enabled:
+            checkpoint_epoch = initialization_checkpoint.get("epoch")
+            if checkpoint_epoch is None:
+                checkpoint_epoch = initialization_checkpoint.get("training_args", {}).get("epoch")
+            if checkpoint_epoch is None or int(checkpoint_epoch) != int(finetune.get("required_epoch", 279)):
+                raise ValueError(
+                    "Specialist fine-tuning requires checkpoint epoch {}, got {}".format(
+                        finetune.get("required_epoch", 279), checkpoint_epoch
+                    )
+                )
+            checkpoint_score = initialization_checkpoint.get(
+                "best_acc", initialization_checkpoint.get("best_metric")
+            )
+            expected_score = 0.4121016412973404
+            if checkpoint_score is None or not np.isclose(
+                float(checkpoint_score), expected_score, rtol=0.0, atol=1e-10
+            ):
+                raise ValueError(
+                    "Specialist fine-tuning requires epoch-279 ET/TC score {:.10f}, got {}".format(
+                        expected_score, checkpoint_score
+                    )
+                )
+        if finetune.get("train_all_parameters", False):
+            model.requires_grad_(True)
+        if getattr(args, "experiment_name", None) == "b1_t1c_focused_50_50":
+            total_parameters = sum(parameter.numel() for parameter in model.parameters())
+            trainable_parameters = sum(
+                parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+            )
+            if trainable_parameters != total_parameters:
+                raise RuntimeError("T1c-focused fine-tuning requires every student parameter to be trainable")
+            print("Loaded B1-weighted pretrained weights.")
+            print("Starting fresh fine-tuning.")
+            print("All student parameters are trainable.")
+            print("Total student parameters:", total_parameters)
+            print("Trainable student parameters:", trainable_parameters)
+        else:
+            print("Fine-tuning starts at epoch 0 with a fresh optimizer and scheduler")
+            if specialist_enabled:
+                trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+                total = sum(parameter.numel() for parameter in model.parameters())
+                if trainable != total:
+                    raise RuntimeError("Specialist fine-tuning requires every parameter to be trainable")
+                print("Loaded epoch-279 3-channel specialist checkpoint.")
+                print("All segmentation backbone parameters are trainable.")
+                if getattr(args, "lesion_presence", {}).get("enabled", False):
+                    print("Only presence_head.* parameters were absent and initialized from scratch.")
+                    print("Presence feature channels:", model.presence_feature_channels)
+                    print("Presence head: AdaptiveAvgPool3d(1) -> Linear(C,128) -> GELU -> Dropout(0.1) -> Linear(128,2)")
+    elif finetune.get("enabled", False) and args.resume is not None:
+        print("Explicit resume: skipping fine-tuning initialization checkpoint")
+    elif finetune.get("enabled", False) and args.checkpoint is not None:
+        print("Eval-only checkpoint load: skipping fine-tuning initialization checkpoint")
 
     if args.checkpoint is not None:
-        checkpoint = torch.load(args.checkpoint, map_location="cpu")
+        checkpoint = load_checkpoint_file(args.checkpoint)
         from collections import OrderedDict
 
         new_state_dict = OrderedDict()
@@ -198,28 +443,260 @@ def main_worker(gpu, args):
         model.load_state_dict(new_state_dict, strict=False)
         if "epoch" in checkpoint:
             start_epoch = checkpoint["epoch"]
-        if "best_acc" in checkpoint:
-            best_acc = checkpoint["best_acc"]
+        best_acc = checkpoint.get("best_acc", 0)
         print("=> loaded checkpoint '{}' (epoch {}) (bestacc {})".format(args.checkpoint, start_epoch, best_acc))
 
     model.cuda(args.gpu)
+
+    kd_config = getattr(args, "knowledge_distillation", {"enabled": False})
+    feature_kd_config = getattr(args, "feature_kd", {"enabled": False})
+    compensation_config = getattr(args, "feature_compensation", {"enabled": False})
+    multi_config = getattr(args, "multi_scale_compensation", {"enabled": False})
+    cross_config = getattr(args, "cross_scale_compensation", {"enabled": False})
+    b6_config = getattr(args, "b6", {"enabled": False})
+    cross_segmentation_only = cross_config.get("enabled", False) and cross_config.get(
+        "mode", "residual_distillation"
+    ) == "segmentation_only"
+    if cross_config.get("enabled", False):
+        model.freeze_backbone()
+    if b6_config.get("enabled", False):
+        model.freeze_backbone()
+        total_parameters = sum(parameter.numel() for parameter in model.parameters())
+        correction_parameters = sum(parameter.numel() for parameter in model.correction_head.parameters())
+        frozen_parameters = total_parameters - correction_parameters
+        trainable_ids = {id(parameter) for parameter in model.correction_head.parameters()}
+        if any(parameter.requires_grad != (id(parameter) in trainable_ids) for parameter in model.parameters()):
+            raise RuntimeError("Only B6a correction-head parameters may be trainable")
+        print("B6a frozen B1-weighted residual correction enabled")
+        print("Total parameters:", total_parameters)
+        print("Frozen B1 parameters:", frozen_parameters)
+        print("Trainable correction-head parameters:", correction_parameters)
+        print(
+            "Feature tensor: encoder1(x_in) / enc0 shape",
+            (args.batch_size, args.feature_size, args.roi_x, args.roi_y, args.roi_z),
+        )
+        print("Correction head: Conv3d 48->32->32->16 (3x3) -> 2 (1x1)")
+        print(
+            "Objective: Dice(TC,ET) + {:.3g}*BCE(TC,ET) + {:.3g}*mean(delta^2)".format(
+                float(b6_config.get("bce_weight", 0.5)),
+                float(b6_config.get("delta_reg_weight", 1e-4)),
+            )
+        )
+        print("Teacher: disabled")
+    if kd_config.get("enabled", False):
+        active_kd_config = kd_config
+    elif feature_kd_config.get("enabled", False):
+        active_kd_config = feature_kd_config
+    elif compensation_config.get("enabled", False):
+        active_kd_config = compensation_config
+    elif multi_config.get("enabled", False):
+        active_kd_config = multi_config
+    else:
+        active_kd_config = cross_config
+    # The teacher is training-only. Eval-only B4c uses the saved student and
+    # compensation weights and must not load or construct a teacher.
+    if (
+        active_kd_config.get("enabled", False)
+        and not cross_segmentation_only
+        and not args.eval_only
+    ):
+        teacher = build_model(
+            args,
+            use_checkpoint=False,
+            feature_compensation=False,
+            multi_scale_compensation=False,
+            cross_scale_compensation=False,
+            b6=False,
+        )
+        load_model_weights(active_kd_config["teacher_checkpoint"], teacher, fold=args.fold, role="KD teacher")
+        teacher.requires_grad_(False)
+        teacher.eval()
+        teacher.cuda(args.gpu)
+        if any(parameter.requires_grad for parameter in teacher.parameters()):
+            raise RuntimeError("KD teacher must be fully frozen")
+        student_parameters = sum(parameter.numel() for parameter in model.parameters())
+        teacher_parameters = sum(parameter.numel() for parameter in teacher.parameters())
+        compensation_modules = [
+            getattr(model, name)
+            for name in (
+                "feature_compensation", "comp_24", "comp_48", "comp_96", "cross_scale_compensator"
+            )
+            if hasattr(model, name)
+        ]
+        compensation_parameters = sum(
+            parameter.numel() for module in compensation_modules for parameter in module.parameters()
+        )
+        if student_parameters - compensation_parameters != teacher_parameters:
+            raise RuntimeError("Student backbone and B0 teacher architectures do not match")
+        print("Frozen KD teacher parameters:", teacher_parameters)
+        if feature_kd_config.get("enabled", False):
+            feature_shape = (
+                args.batch_size,
+                args.feature_size * 16,
+                args.roi_x // 32,
+                args.roi_y // 32,
+                args.roi_z // 32,
+            )
+            print("B4b feature KD enabled")
+            print("Selected feature level:", DEEPEST_ENCODER_FEATURE_LEVEL)
+            print("Selected feature tensor:", DEEPEST_ENCODER_FEATURE_TENSOR)
+            print("Teacher feature shape:", feature_shape)
+            print("Student feature shape:", feature_shape)
+            print("lambda_feat:", float(feature_kd_config["lambda_feat"]))
+            print("Output/logit KD disabled")
+        if compensation_config.get("enabled", False):
+            feature_shape = (
+                args.batch_size,
+                args.feature_size * 16,
+                args.roi_x // 32,
+                args.roi_y // 32,
+                args.roi_z // 32,
+            )
+            print("B4c feature compensation enabled")
+            print("Selected feature level:", DEEPEST_ENCODER_FEATURE_LEVEL)
+            print("Selected feature tensor:", DEEPEST_ENCODER_FEATURE_TENSOR)
+            print("Teacher feature shape:", feature_shape)
+            print("Student feature shape:", feature_shape)
+            print("Compensation input shape:", feature_shape)
+            print("Compensation output shape:", feature_shape)
+            print("lambda_delta:", float(compensation_config["lambda_delta"]))
+            print("Output/logit KD disabled")
+            print("B4b feature KD disabled")
+            print("Compensation parameters:", compensation_parameters)
+            print("Total model/trainable parameters:", student_parameters)
+        if multi_config.get("enabled", False):
+            scale_shapes = {
+                "24": (args.batch_size, args.feature_size * 2, args.roi_x // 4, args.roi_y // 4, args.roi_z // 4),
+                "48": (args.batch_size, args.feature_size, args.roi_x // 2, args.roi_y // 2, args.roi_z // 2),
+                "96": (args.batch_size, args.feature_size, args.roi_x, args.roi_y, args.roi_z),
+            }
+            print("B5 selective multi-scale compensation enabled (T1c only)")
+            for scale in ("24", "48", "96"):
+                module = getattr(model, f"comp_{scale}")
+                count = sum(parameter.numel() for parameter in module.parameters())
+                print(f"Scale {scale} feature shape: {scale_shapes[scale]}; parameters: {count}")
+            print("Scale weights: 24=0.40, 48=0.26, 96=1.00")
+            print("lambda_delta:", float(multi_config["lambda_delta"]))
+            print("Compensation parameters:", compensation_parameters)
+            if compensation_parameters != 28_224:
+                raise RuntimeError(f"Unexpected B5 compensation parameter count: {compensation_parameters}")
+            print("Total model/trainable parameters:", student_parameters)
+            print("Teacher is training-only; output/logit and direct feature KD are disabled")
+        if cross_config.get("enabled", False):
+            compensator = model.cross_scale_compensator
+            total_parameters = sum(parameter.numel() for parameter in model.parameters())
+            trainable_parameters = sum(
+                parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+            )
+            frozen_student_parameters = total_parameters - trainable_parameters
+            component_counts = {
+                "24^3 stage": sum(p.numel() for p in compensator.stage24.parameters()),
+                "48^3 stage": sum(p.numel() for p in compensator.stage48.parameters()),
+                "96^3 stage": sum(p.numel() for p in compensator.stage96.parameters()),
+                "head24": sum(p.numel() for p in compensator.head24.parameters()),
+                "head48": sum(p.numel() for p in compensator.head48.parameters()),
+                "head96": sum(p.numel() for p in compensator.head96.parameters()),
+            }
+            trainable_ids = {id(parameter) for parameter in compensator.parameters()}
+            if any(
+                parameter.requires_grad != (id(parameter) in trainable_ids)
+                for parameter in model.parameters()
+            ):
+                raise RuntimeError("Every trainable parameter must belong to the cross-scale compensator")
+            print("Frozen cross-scale spatial compensation enabled (exact no-T1c only)")
+            print("Total model parameters:", total_parameters)
+            print("Frozen student parameters:", frozen_student_parameters)
+            print("Trainable compensator parameters:", trainable_parameters)
+            for name, count in component_counts.items():
+                print(f"  {name} parameters: {count}")
+            print("Total compensation parameter count:", sum(component_counts.values()))
+            print("Hierarchy: H24 -> H48 -> H96")
+            print("Teacher is fully frozen and training-only")
+
+    if cross_segmentation_only:
+        compensator = model.cross_scale_compensator
+        total_parameters = sum(parameter.numel() for parameter in model.parameters())
+        trainable_parameters = sum(
+            parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+        )
+        frozen_student_parameters = total_parameters - trainable_parameters
+        component_counts = {
+            "24^3 stage": sum(p.numel() for p in compensator.stage24.parameters()),
+            "48^3 stage": sum(p.numel() for p in compensator.stage48.parameters()),
+            "96^3 stage": sum(p.numel() for p in compensator.stage96.parameters()),
+            "head24": sum(p.numel() for p in compensator.head24.parameters()),
+            "head48": sum(p.numel() for p in compensator.head48.parameters()),
+            "head96": sum(p.numel() for p in compensator.head96.parameters()),
+        }
+        trainable_ids = {id(parameter) for parameter in compensator.parameters()}
+        if any(
+            parameter.requires_grad != (id(parameter) in trainable_ids)
+            for parameter in model.parameters()
+        ):
+            raise RuntimeError("Every trainable parameter must belong to the cross-scale compensator")
+        print("Segmentation-only cross-scale compensation enabled (exact no-T1c only)")
+        print("Total model parameters:", total_parameters)
+        print("Frozen B1 parameters:", frozen_student_parameters)
+        print("Trainable compensator parameters:", trainable_parameters)
+        for name, count in component_counts.items():
+            print(f"  {name} parameters: {count}")
+        print("Total compensator parameter count:", sum(component_counts.values()))
+        print("Hierarchy: H24 -> H48 -> H96")
+        print("Teacher: disabled (not instantiated)")
+        print("Objective: segmentation loss only")
 
     if args.distributed:
         torch.cuda.set_device(args.gpu)
         if args.norm_name == "batch":
             model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
         model.cuda(args.gpu)
-        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], output_device=args.gpu)
+        model = torch.nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=[args.gpu],
+            output_device=args.gpu,
+            find_unused_parameters=(
+                getattr(args, "feature_compensation", {}).get("enabled", False)
+                or getattr(args, "multi_scale_compensation", {}).get("enabled", False)
+                or getattr(args, "cross_scale_compensation", {}).get("enabled", False)
+                or getattr(args, "b6", {}).get("enabled", False)
+            ),
+        )
+    optimized_parameters = (
+        [parameter for parameter in model.parameters() if parameter.requires_grad]
+        if (cross_config.get("enabled", False) or b6_config.get("enabled", False))
+        else model.parameters()
+    )
     if args.optim_name == "adam":
-        optimizer = torch.optim.Adam(model.parameters(), lr=args.optim_lr, weight_decay=args.reg_weight)
+        optimizer = torch.optim.Adam(optimized_parameters, lr=args.optim_lr, weight_decay=args.reg_weight)
     elif args.optim_name == "adamw":
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.optim_lr, weight_decay=args.reg_weight)
+        optimizer = torch.optim.AdamW(optimized_parameters, lr=args.optim_lr, weight_decay=args.reg_weight)
     elif args.optim_name == "sgd":
         optimizer = torch.optim.SGD(
-            model.parameters(), lr=args.optim_lr, momentum=args.momentum, nesterov=True, weight_decay=args.reg_weight
+            optimized_parameters, lr=args.optim_lr, momentum=args.momentum, nesterov=True, weight_decay=args.reg_weight
         )
     else:
         raise ValueError("Unsupported Optimization Procedure: " + str(args.optim_name))
+    if teacher is not None:
+        optimized_ids = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+        if any(id(parameter) in optimized_ids for parameter in teacher.parameters()):
+            raise RuntimeError("KD teacher parameters must not be included in the optimizer")
+    if cross_config.get("enabled", False):
+        optimized_ids = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+        expected_ids = {
+            id(parameter)
+            for parameter in (model.module if hasattr(model, "module") else model)
+            .cross_scale_compensator.parameters()
+        }
+        if optimized_ids != expected_ids:
+            raise RuntimeError("Optimizer must contain only cross-scale compensator parameters")
+    if b6_config.get("enabled", False):
+        optimized_ids = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+        expected_ids = {
+            id(parameter)
+            for parameter in (model.module if hasattr(model, "module") else model).correction_head.parameters()
+        }
+        if optimized_ids != expected_ids:
+            raise RuntimeError("Optimizer must contain only B6a correction-head parameters")
 
     if args.lrschedule == "warmup_cosine":
         scheduler = LinearWarmupCosineAnnealingLR(
@@ -231,6 +708,20 @@ def main_worker(gpu, args):
             scheduler.step(epoch=start_epoch)
     else:
         scheduler = None
+
+    if (
+        getattr(args, "experiment_name", None) == "b1_t1c_focused_50_50"
+        and args.resume is None
+        and args.checkpoint is None
+    ):
+        print("Optimizer and scheduler initialized from scratch.")
+
+    scaler = GradScaler() if args.amp else None
+    if args.resume is not None:
+        resume_state = load_training_checkpoint(args.resume, model, optimizer, scheduler, scaler, args)
+        start_epoch = resume_state["start_epoch"]
+        resumed_best_acc = resume_state["best_metric"]
+        resumed_best_epoch = resume_state["best_epoch"]
 
     semantic_classes = ["Dice_Val_TC", "Dice_Val_WT", "Dice_Val_ET"]
 
@@ -244,10 +735,14 @@ def main_worker(gpu, args):
         args=args,
         model_inferer=model_inferer,
         scheduler=scheduler,
+        scaler=scaler,
         start_epoch=start_epoch,
+        initial_best_metric=resumed_best_acc,
+        initial_best_epoch=resumed_best_epoch,
         post_sigmoid=post_sigmoid,
         post_pred=post_pred,
         semantic_classes=semantic_classes,
+        teacher=teacher,
     )
     return accuracy
 

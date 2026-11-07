@@ -1,0 +1,53 @@
+experiment:
+  name: t1c_missing_3ch_specialist
+  fold: 2
+  seed: 12345
+
+data:
+  dataset: brats2024
+  data_dir: /net/cremi/abennabi/espaces/travail/trdp/SwinUNETR/data/brats2024
+  json_list: ./jsons/brats2024_folds.json
+
+output:
+  logdir: t1c_missing_3ch_specialist/fold_2
+
+specialist:
+  enabled: true
+  input_modalities: [t1n, t2w, t2f]
+  excluded_modality: t1c
+  initialize_from_scratch: true
+
+model:
+  architecture: swinunetr
+  in_channels: 3
+  out_channels: 3
+  feature_size: 48
+  roi_x: 96
+  roi_y: 96
+  roi_z: 96
+  use_checkpoint: true
+
+training:
+  max_epochs: 300
+  batch_size: 1
+  workers: 8
+  optim_name: adamw
+  optim_lr: 0.0001
+  reg_weight: 0.00001
+  lrschedule: warmup_cosine
+  warmup_epochs: 50
+  squared_dice: true
+
+missing_modality:
+  enabled: false
+
+validation:
+  val_every: 10
+  sw_batch_size: 4
+  infer_overlap: 0.5
+
+checkpoint:
+  save_checkpoint: true
+  save_last: true
+  selection_condition: all
+  selection_metric: et_tc_mean

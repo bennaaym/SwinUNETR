@@ -12,11 +12,139 @@
 import json
 import math
 import os
+from copy import deepcopy
 
 import numpy as np
 import torch
 
 from monai import data, transforms
+from monai.transforms import MapTransform, Randomizable
+
+
+_SOURCE_MODALITIES = ("t1n", "t1c", "t2w", "t2f")
+
+
+class RandETTCAwareCropd(Randomizable, MapTransform):
+    """Crop around a raw-label ET, TC-non-ET, or background voxel."""
+
+    categories = ("et", "tc_non_et", "background")
+
+    def __init__(self, keys, label_key, spatial_size, ratios):
+        MapTransform.__init__(self, keys)
+        Randomizable.__init__(self)
+        self.label_key = label_key
+        self.spatial_size = tuple(int(value) for value in spatial_size)
+        self.ratios = np.asarray([float(ratios[name]) for name in self.categories], dtype=float)
+        self.ratios /= self.ratios.sum()
+
+    @staticmethod
+    def _raw_label(label):
+        if label.ndim == 4:
+            if label.shape[0] != 1:
+                raise ValueError(f"Expected one raw label channel, got {tuple(label.shape)}")
+            return label[0]
+        if label.ndim == 3:
+            return label
+        raise ValueError(f"Expected a 3D raw label, got {tuple(label.shape)}")
+
+    def _choose_category(self, masks):
+        requested_index = int(self.R.choice(len(self.categories), p=self.ratios))
+        requested = self.categories[requested_index]
+        if requested == "et":
+            fallback_order = ("et", "tc_non_et", "background")
+        elif requested == "tc_non_et":
+            fallback_order = ("tc_non_et", "et", "background")
+        else:
+            fallback_order = ("background",)
+        for actual in fallback_order:
+            if np.any(masks[actual]):
+                transition = "none" if actual == requested else f"{requested}_to_{actual}"
+                return requested, actual, transition
+        raise RuntimeError(
+            f"No valid crop-center voxels are available for requested category '{requested}'"
+        )
+
+    def __call__(self, data):
+        result = dict(data)
+        raw = self._raw_label(result[self.label_key])
+        raw_array = raw.detach().cpu().numpy() if isinstance(raw, torch.Tensor) else np.asarray(raw)
+        masks = {
+            "et": raw_array == 3,
+            "tc_non_et": raw_array == 1,
+            "background": ~np.isin(raw_array, (1, 2, 3)),
+        }
+        requested, category, fallback_transition = self._choose_category(masks)
+        candidates = np.argwhere(masks[category])
+        center = candidates[int(self.R.randint(len(candidates)))]
+        center_label = int(raw_array[tuple(center)])
+        foreground = masks["et"] | masks["tc_non_et"] | (raw_array == 2)
+        center_is_valid = {
+            "et": center_label == 3,
+            "tc_non_et": center_label == 1,
+            "background": not bool(foreground[tuple(center)]),
+        }[category]
+        if not center_is_valid:
+            raise RuntimeError(
+                f"Selected {category} crop center failed its raw-label sanity check: "
+                f"label={center_label}, center={tuple(int(value) for value in center)}"
+            )
+
+        spatial_shape = raw_array.shape
+        starts = []
+        for coordinate, image_size, crop_size in zip(center, spatial_shape, self.spatial_size):
+            if image_size < crop_size:
+                raise ValueError(
+                    f"Input spatial shape {spatial_shape} is smaller than crop {self.spatial_size}"
+                )
+            starts.append(min(max(int(coordinate) - crop_size // 2, 0), image_size - crop_size))
+        slices = tuple(slice(start, start + size) for start, size in zip(starts, self.spatial_size))
+        for key in self.key_iterator(result):
+            result[key] = result[key][(...,) + slices]
+        if result[self.label_key].ndim == 4 and result[self.label_key].shape[0] == 1:
+            # The repository's BraTS conversion expects a scalar raw-label
+            # volume and creates the TC/WT/ET channel dimension itself.
+            result[self.label_key] = result[self.label_key][0]
+        result["crop_requested_category"] = requested
+        result["crop_category"] = category
+        result["crop_fallback"] = fallback_transition != "none"
+        result["crop_fallback_transition"] = fallback_transition
+        result["crop_center_raw_label"] = center_label
+        result["crop_center_sanity_ok"] = True
+        return result
+
+
+def select_input_modalities(files, modalities):
+    """Physically remove unrequested MRI files before MONAI builds the image tensor."""
+    modalities = tuple(modalities)
+    if len(modalities) != 3 or len(set(modalities)) != 3:
+        raise ValueError(f"A specialist requires exactly three unique modalities, got {modalities}")
+    unknown = set(modalities) - set(_SOURCE_MODALITIES)
+    if unknown:
+        raise ValueError(f"Unknown specialist modalities: {sorted(unknown)}")
+    excluded = tuple(name for name in _SOURCE_MODALITIES if name not in modalities)
+    expected = tuple(name for name in _SOURCE_MODALITIES if name not in excluded)
+    if len(excluded) != 1 or modalities != expected:
+        raise ValueError(
+            f"Specialist modalities must preserve source order after excluding one channel; got {modalities}"
+        )
+    selected = []
+    indices = [_SOURCE_MODALITIES.index(name) for name in modalities]
+    for item in files:
+        images = item.get("image")
+        if not isinstance(images, list) or len(images) != len(_SOURCE_MODALITIES):
+            raise ValueError("Expected each BraTS sample to contain four ordered modality files")
+        for index, (path, modality) in enumerate(zip(images, _SOURCE_MODALITIES)):
+            if not os.path.basename(path).endswith(f"-{modality}.nii.gz"):
+                raise ValueError(
+                    f"BraTS image order mismatch: expected {modality} at source channel "
+                    f"{index}, got '{path}'"
+                )
+        new_item = deepcopy(item)
+        new_item["image"] = [images[index] for index in indices]
+        if any(f"-{excluded[0]}.nii.gz" in path for path in new_item["image"]):
+            raise RuntimeError(f"Excluded modality {excluded[0]} remained in a specialist sample")
+        selected.append(new_item)
+    return selected
 
 
 class Sampler(torch.utils.data.Sampler):
@@ -97,7 +225,7 @@ def _brats_label_transform(dataset: str) -> transforms.MapTransform:
     BraTS2021 : ET = label 4  (original pipeline)
     BraTS2023 : ET = label 3  (label 4 does not exist)
     BraTS2024 : ET = label 3, RC (Resection Cavity) = label 4
-                RC is included in WT (Option B — recommended for post-treatment)
+                RC is excluded from TC, WT, and ET
 
     Output channels in all cases: [TC, WT, ET]
     """
@@ -135,21 +263,123 @@ def _brats_label_transform(dataset: str) -> transforms.MapTransform:
     )
 
 
+def _union_sampling_label(label):
+    """Binary TC/WT/ET union used only to select tumor-aware crop centers."""
+    if isinstance(label, torch.Tensor):
+        return torch.any(label != 0, dim=0, keepdim=True).to(dtype=label.dtype)
+    return np.any(label != 0, axis=0, keepdims=True).astype(label.dtype)
+
+
+def _training_crop_transforms(args):
+    roi = [args.roi_x, args.roi_y, args.roi_z]
+    sampling = getattr(args, "sampling", {})
+    if sampling.get("strategy") != "tumor_aware":
+        return [
+            transforms.CropForegroundd(
+                keys=["image", "label"],
+                source_key="image",
+                k_divisible=roi,
+                allow_smaller=True,
+            ),
+            transforms.RandSpatialCropd(
+                keys=["image", "label"], roi_size=roi, random_size=False
+            ),
+        ]
+
+    return [
+        transforms.CopyItemsd(keys="label", names="sampling_label"),
+        transforms.Lambdad(keys="sampling_label", func=_union_sampling_label),
+        transforms.CropForegroundd(
+            keys=["image", "label", "sampling_label"],
+            source_key="image",
+            k_divisible=roi,
+            allow_smaller=True,
+        ),
+        transforms.RandCropByPosNegLabeld(
+            keys=["image", "label", "sampling_label"],
+            label_key="sampling_label",
+            spatial_size=roi,
+            pos=float(sampling["pos"]),
+            neg=float(sampling["neg"]),
+            num_samples=1,
+            allow_smaller=False,
+        ),
+        transforms.DeleteItemsd(keys="sampling_label"),
+    ]
+
+
 def get_loader(args):
     data_dir = args.data_dir
     datalist_json = args.json_list
     train_files, validation_files = datafold_read(datalist=datalist_json, basedir=data_dir, fold=args.fold)
+    specialist = getattr(args, "specialist", {"enabled": False})
+    specialist_enabled = specialist.get("enabled", False)
+    train_folds = sorted({item["fold"] for item in train_files if "fold" in item})
+    validation_folds = sorted({item["fold"] for item in validation_files if "fold" in item})
+    if validation_folds != [args.fold]:
+        raise ValueError(
+            f"Expected validation fold [{args.fold}], but loader contains folds {validation_folds}"
+        )
+    train_patients = {item["patient"] for item in train_files if "patient" in item}
+    validation_patients = {item["patient"] for item in validation_files if "patient" in item}
+    if (getattr(args, "missing_modality", {}).get("enabled", False) or specialist_enabled) and not all(
+        "patient" in item for item in train_files + validation_files
+    ):
+        raise ValueError("Patient-overlap verification requires a patient field for every sample")
+    patient_overlap = train_patients & validation_patients
+    if patient_overlap:
+        examples = sorted(patient_overlap)[:5]
+        raise ValueError(f"Patient overlap between training and validation: {examples}")
+    if getattr(args, "rank", 0) == 0:
+        print("Training folds:", train_folds)
+        print("Validation fold:", args.fold)
+        if train_patients or validation_patients:
+            print("Patient overlap: none")
+    if specialist_enabled:
+        if train_folds != [0, 1, 3, 4] or validation_folds != [2]:
+            raise ValueError(
+                f"3-channel specialist requires training folds [0, 1, 3, 4] and validation fold [2], "
+                f"got {train_folds} and {validation_folds}"
+            )
+        modalities = specialist["input_modalities"]
+        train_files = select_input_modalities(train_files, modalities)
+        validation_files = select_input_modalities(validation_files, modalities)
+        if getattr(args, "rank", 0) == 0:
+            print(f"3-channel {specialist['excluded_modality']}-missing specialist enabled")
+            print("Input modalities:", modalities)
+            print("Input channels: 3")
+            print(f"{specialist['excluded_modality']} excluded from model input")
     label_transform = _brats_label_transform(getattr(args, "dataset", "brats2021"))
-    train_transform = transforms.Compose(
-        [
+    crop_sampling = getattr(args, "crop_sampling", {"enabled": False})
+    if crop_sampling.get("enabled", False):
+        roi = [args.roi_x, args.roi_y, args.roi_z]
+        training_prefix = [
+            transforms.LoadImaged(keys=["image", "label"]),
+            transforms.EnsureChannelFirstd(keys="label", channel_dim="no_channel"),
+            transforms.CropForegroundd(
+                keys=["image", "label"], source_key="image", k_divisible=roi, allow_smaller=True
+            ),
+            RandETTCAwareCropd(
+                keys=["image", "label"],
+                label_key="label",
+                spatial_size=roi,
+                ratios={
+                    "et": crop_sampling["et_ratio"],
+                    "tc_non_et": crop_sampling["tc_non_et_ratio"],
+                    "background": crop_sampling["background_ratio"],
+                },
+            ),
+            label_transform,
+        ]
+    else:
+        training_prefix = [
             transforms.LoadImaged(keys=["image", "label"]),
             label_transform,
-            transforms.CropForegroundd(
-                keys=["image", "label"], source_key="image", k_divisible=[args.roi_x, args.roi_y, args.roi_z], allow_smaller=True
-            ),
-            transforms.RandSpatialCropd(
-                keys=["image", "label"], roi_size=[args.roi_x, args.roi_y, args.roi_z], random_size=False
-            ),
+            *_training_crop_transforms(args),
+        ]
+    train_transform = transforms.Compose(
+        [
+            *training_prefix,
             transforms.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             transforms.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
             transforms.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
