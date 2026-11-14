@@ -17,6 +17,12 @@ SCRATCH_SPECIALIST_MODALITIES = {
 }
 T1C_SPECIALIST_ETTC_SAMPLING = "t1c_specialist_ettc_sampling"
 T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE = "t1c_specialist_ettc_sampling_presence"
+T1C_SPECIALIST_RECON_REFINE = "not1c_specialist_multiscale_recon_refine"
+T1C_SPECIALIST_RECON_ONLY = "not1c_specialist_multiscale_recon_only"
+T1C_SPECIALIST_REFINE_ONLY = "not1c_specialist_refine_only"
+T1C_SPECIALIST_RECON_ONLY_FROZEN = "not1c_specialist_multiscale_recon_only_frozen"
+T1C_SPECIALIST_REFINE_ONLY_FROZEN = "not1c_specialist_refine_only_frozen"
+T1C_SPECIALIST_RECON_GUIDED_REFINE = "not1c_specialist_frozen_recon_guided_refine"
 SPECIALIST_EXPERIMENTS = {
     T1C_MISSING_SPECIALIST,
     "t1n_missing_3ch_specialist",
@@ -24,6 +30,12 @@ SPECIALIST_EXPERIMENTS = {
     "t2f_missing_3ch_specialist",
     T1C_SPECIALIST_ETTC_SAMPLING,
     T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE,
+    T1C_SPECIALIST_RECON_REFINE,
+    T1C_SPECIALIST_RECON_ONLY,
+    T1C_SPECIALIST_REFINE_ONLY,
+    T1C_SPECIALIST_RECON_ONLY_FROZEN,
+    T1C_SPECIALIST_REFINE_ONLY_FROZEN,
+    T1C_SPECIALIST_RECON_GUIDED_REFINE,
 }
 SPECIALIST_EPOCH_279_CHECKPOINT = "./runs/t1c_missing_3ch_specialist/fold_2/best_et_tc.pt"
 EXPECTED_B1_MASKS = {
@@ -148,6 +160,21 @@ _SPECIALIST_KEYS = {
     "presence_loss_weight",
 }
 _CROP_SAMPLING_KEYS = {"enabled", "et_ratio", "tc_non_et_ratio", "background_ratio"}
+_T1C_RECON_REFINE_KEYS = {
+    "enabled",
+    "enable_t1c_reconstruction",
+    "enable_refinement",
+    "lambda_recon",
+    "lambda_refine",
+    "reconstruction_deep_supervision",
+    "reconstruction_loss_weights",
+    "init_specialist_checkpoint",
+    "baseline_metrics",
+    "freeze_pretrained_specialist",
+    "use_reconstruction_features_for_refinement",
+    "reconstruction_init_checkpoint",
+}
+_DEBUG_KEYS = {"debug_gradients", "debug_parameter_updates"}
 _B5_SCALES = {
     "scale_24": {"enabled": True, "channels": 96, "weight": 0.40},
     "scale_48": {"enabled": True, "channels": 48, "weight": 0.26},
@@ -336,6 +363,144 @@ def validate_experiment_config(config):
         T1C_SPECIALIST_ETTC_SAMPLING,
         T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE,
     }
+    recon_refine_experiment = experiment_name in {
+        T1C_SPECIALIST_RECON_REFINE,
+        T1C_SPECIALIST_RECON_ONLY,
+        T1C_SPECIALIST_REFINE_ONLY,
+        T1C_SPECIALIST_RECON_ONLY_FROZEN,
+        T1C_SPECIALIST_REFINE_ONLY_FROZEN,
+        T1C_SPECIALIST_RECON_GUIDED_REFINE,
+    }
+    warm_start_specialist = specialist_finetune or recon_refine_experiment
+    recon_refine = config.get("t1c_recon_refine", {})
+    if not isinstance(recon_refine, dict):
+        raise ValueError("t1c_recon_refine must be a mapping")
+    unknown = set(recon_refine) - _T1C_RECON_REFINE_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in t1c_recon_refine: {', '.join(sorted(unknown))}")
+    recon_refine_enabled = recon_refine.get("enabled", False)
+    if not isinstance(recon_refine_enabled, bool):
+        raise ValueError("t1c_recon_refine.enabled must be true or false")
+    if recon_refine_enabled != recon_refine_experiment:
+        raise ValueError(
+            "t1c_recon_refine.enabled must be used exactly with the reconstruction/refinement experiment"
+        )
+    if recon_refine_enabled:
+        expected_branches = {
+            T1C_SPECIALIST_RECON_REFINE: (True, True),
+            T1C_SPECIALIST_RECON_ONLY: (True, False),
+            T1C_SPECIALIST_REFINE_ONLY: (False, True),
+            T1C_SPECIALIST_RECON_ONLY_FROZEN: (True, False),
+            T1C_SPECIALIST_REFINE_ONLY_FROZEN: (False, True),
+            T1C_SPECIALIST_RECON_GUIDED_REFINE: (True, True),
+        }[experiment_name]
+        actual_branches = (
+            recon_refine.get("enable_t1c_reconstruction"),
+            recon_refine.get("enable_refinement"),
+        )
+        if actual_branches != expected_branches:
+            raise ValueError(
+                "t1c_recon_refine branch flags must be reconstruction={} refinement={} for {}".format(
+                    *expected_branches, experiment_name
+                )
+            )
+        for key in ("lambda_recon", "lambda_refine"):
+            value = recon_refine.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError(f"t1c_recon_refine.{key} must be a non-negative number")
+        expected_lambdas = {
+            T1C_SPECIALIST_RECON_REFINE: (0.1, 0.5),
+            T1C_SPECIALIST_RECON_ONLY: (0.1, 0.0),
+            T1C_SPECIALIST_REFINE_ONLY: (0.0, 0.5),
+            T1C_SPECIALIST_RECON_ONLY_FROZEN: (0.1, 0.0),
+            T1C_SPECIALIST_REFINE_ONLY_FROZEN: (0.0, 0.5),
+            T1C_SPECIALIST_RECON_GUIDED_REFINE: (0.1, 1.0),
+        }[experiment_name]
+        if (
+            float(recon_refine["lambda_recon"]),
+            float(recon_refine["lambda_refine"]),
+        ) != expected_lambdas:
+            raise ValueError(
+                "t1c_recon_refine lambdas must be lambda_recon={} lambda_refine={} for {}".format(
+                    *expected_lambdas, experiment_name
+                )
+            )
+        if not isinstance(recon_refine.get("reconstruction_deep_supervision"), bool):
+            raise ValueError(
+                "t1c_recon_refine.reconstruction_deep_supervision must be true or false"
+            )
+        weights = recon_refine.get("reconstruction_loss_weights")
+        if recon_refine.get("enable_t1c_reconstruction"):
+            if not isinstance(weights, dict) or set(weights) != {"low", "mid", "full"}:
+                raise ValueError(
+                    "t1c_recon_refine.reconstruction_loss_weights must contain low, mid, and full"
+                )
+            if any(
+                isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0
+                for value in weights.values()
+            ) or not math.isclose(sum(weights.values()), 1.0, rel_tol=0.0, abs_tol=1e-8):
+                raise ValueError("T1c reconstruction loss weights must be non-negative and sum to 1.0")
+        baseline_metrics = recon_refine.get("baseline_metrics")
+        if baseline_metrics is not None:
+            if not isinstance(baseline_metrics, dict) or set(baseline_metrics) != {
+                "ET", "TC", "WT", "ET_TC_mean"
+            }:
+                raise ValueError("t1c_recon_refine.baseline_metrics must contain ET, TC, WT, ET_TC_mean")
+            if any(
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                for value in baseline_metrics.values()
+            ):
+                raise ValueError("t1c_recon_refine.baseline_metrics values must be numeric")
+        init_checkpoint = recon_refine.get("init_specialist_checkpoint")
+        if init_checkpoint is not None and (
+            not isinstance(init_checkpoint, str) or not init_checkpoint.strip()
+        ):
+            raise ValueError(
+                "t1c_recon_refine.init_specialist_checkpoint must be a non-empty path or null"
+            )
+        freeze_specialist = recon_refine.get("freeze_pretrained_specialist", False)
+        if not isinstance(freeze_specialist, bool):
+            raise ValueError("t1c_recon_refine.freeze_pretrained_specialist must be true or false")
+        frozen_experiment = experiment_name in {
+            T1C_SPECIALIST_RECON_ONLY_FROZEN,
+            T1C_SPECIALIST_REFINE_ONLY_FROZEN,
+            T1C_SPECIALIST_RECON_GUIDED_REFINE,
+        }
+        if freeze_specialist != frozen_experiment:
+            raise ValueError(
+                "freeze_pretrained_specialist must be {} for {}".format(
+                    str(frozen_experiment).lower(), experiment_name
+                )
+            )
+        guided_refinement = recon_refine.get(
+            "use_reconstruction_features_for_refinement", False
+        )
+        if not isinstance(guided_refinement, bool):
+            raise ValueError(
+                "use_reconstruction_features_for_refinement must be true or false"
+            )
+        expected_guided = experiment_name == T1C_SPECIALIST_RECON_GUIDED_REFINE
+        if guided_refinement != expected_guided:
+            raise ValueError(
+                "use_reconstruction_features_for_refinement must be {} for {}".format(
+                    str(expected_guided).lower(), experiment_name
+                )
+            )
+        reconstruction_init = recon_refine.get("reconstruction_init_checkpoint")
+        if reconstruction_init is not None and (
+            not isinstance(reconstruction_init, str) or not reconstruction_init.strip()
+        ):
+            raise ValueError(
+                "t1c_recon_refine.reconstruction_init_checkpoint must be a non-empty path or null"
+            )
+    debug = config.get("debug", {})
+    if not isinstance(debug, dict):
+        raise ValueError("debug must be a mapping")
+    unknown = set(debug) - _DEBUG_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in debug: {', '.join(sorted(unknown))}")
+    if any(not isinstance(value, bool) for value in debug.values()):
+        raise ValueError("debug values must be true or false")
     specialist = config.get("specialist", {})
     if not isinstance(specialist, dict):
         raise ValueError("specialist must be a mapping")
@@ -719,7 +884,7 @@ def validate_experiment_config(config):
             raise ValueError(
                 f"specialist.input_modalities must be exactly {expected_modalities} when excluding {excluded_modality}"
             )
-        if not specialist_finetune:
+        if not warm_start_specialist:
             expected_experiment_name = f"{excluded_modality}_missing_3ch_specialist"
             if experiment_name != expected_experiment_name:
                 raise ValueError(
@@ -728,7 +893,11 @@ def validate_experiment_config(config):
                 )
         elif excluded_modality != "t1c":
             raise ValueError("The existing S1/S2 fine-tuning experiments require excluded_modality: t1c")
-        expected_scratch = not specialist_finetune
+        expected_scratch = (
+            recon_refine.get("init_specialist_checkpoint") is None
+            if recon_refine_experiment
+            else not specialist_finetune
+        )
         if specialist.get("initialize_from_scratch") is not expected_scratch:
             raise ValueError(
                 "specialist.initialize_from_scratch must be {}".format(
@@ -736,23 +905,36 @@ def validate_experiment_config(config):
                 )
             )
         expected_training = {
-            "max_epochs": 100 if specialist_finetune else 300,
+            "max_epochs": (
+                30
+                if experiment_name == T1C_SPECIALIST_RECON_ONLY_FROZEN
+                else (100 if warm_start_specialist else 300)
+            ),
             "batch_size": 1,
             "workers": 8,
             "optim_name": "adamw",
-            "optim_lr": 0.00002 if specialist_finetune else 0.0001,
             "reg_weight": 0.00001,
             "lrschedule": "warmup_cosine",
-            "warmup_epochs": 5 if specialist_finetune else 50,
+            "warmup_epochs": 5 if warm_start_specialist else 50,
             "squared_dice": True,
         }
         for key, expected in expected_training.items():
             if training.get(key) != expected:
                 raise ValueError(f"3-channel specialist requires training.{key} = {expected!r}")
+        optim_lr = training.get("optim_lr")
+        if recon_refine_experiment:
+            if isinstance(optim_lr, bool) or not isinstance(optim_lr, (int, float)) or optim_lr <= 0:
+                raise ValueError("Reconstruction/refinement training.optim_lr must be positive")
+        elif optim_lr != (0.00002 if specialist_finetune else 0.0001):
+            raise ValueError(
+                "3-channel specialist requires training.optim_lr = {!r}".format(
+                    0.00002 if specialist_finetune else 0.0001
+                )
+            )
         if training.get("noamp", False) is not False:
             raise ValueError("3-channel specialist requires AMP (training.noamp: false)")
         expected_validation = {
-            "val_every": 5 if specialist_finetune else 10,
+            "val_every": 5 if warm_start_specialist else 10,
             "sw_batch_size": 4,
             "infer_overlap": 0.5,
         }
@@ -799,6 +981,15 @@ def validate_experiment_config(config):
                     raise ValueError("S2 requires specialist.presence_loss_weight = 0.1")
             elif "presence_loss_weight" in specialist:
                 raise ValueError("S1 must not configure a presence loss")
+        elif recon_refine_experiment:
+            if crop_sampling_enabled:
+                raise ValueError("The reconstruction/refinement experiment retains uniform random crops")
+            if specialist.get("ettc_aware_sampling", False) or specialist.get("lesion_presence", False):
+                raise ValueError("The reconstruction/refinement experiment must not enable S1/S2 methods")
+            if finetune_enabled:
+                raise ValueError(
+                    "Use t1c_recon_refine.init_specialist_checkpoint instead of finetune"
+                )
         else:
             if crop_sampling_enabled:
                 raise ValueError("The baseline specialist must retain uniform random crops")
@@ -834,11 +1025,19 @@ def validate_experiment_config(config):
             "t1n": "mean_dice",
             "t2w": "mean_dice",
         }[excluded_modality]
+        if experiment_name == T1C_SPECIALIST_RECON_ONLY_FROZEN:
+            expected_selection_metric = "reconstruction_mae"
         if checkpoint.get("selection_metric") != expected_selection_metric:
             raise ValueError(
                 f"Specialist excluding {excluded_modality} requires checkpoint.selection_metric "
                 f"= '{expected_selection_metric}'"
             )
+        selection_mode = checkpoint.get("selection_mode", "max")
+        expected_mode = (
+            "min" if experiment_name == T1C_SPECIALIST_RECON_ONLY_FROZEN else "max"
+        )
+        if selection_mode != expected_mode:
+            raise ValueError(f"checkpoint.selection_mode must be '{expected_mode}'")
     if oracle_enabled:
         if architecture != "swinunetr":
             raise ValueError("Oracle evaluation requires model.architecture = 'swinunetr'")
@@ -972,6 +1171,8 @@ def config_to_argparse_defaults(config):
         "multi_scale_compensation",
         "cross_scale_compensation",
         "b6",
+        "t1c_recon_refine",
+        "debug",
         "oracle_evaluation",
         "eval_only",
     }
@@ -992,7 +1193,7 @@ def config_to_argparse_defaults(config):
                 "modality_masks",
             }
         elif section == "checkpoint":
-            special = {"selection_condition", "selection_metric"}
+            special = {"selection_condition", "selection_metric", "selection_mode"}
         if section == "model":
             special = {"b3"}
         unknown = set(values) - set(mapping) - special
@@ -1004,6 +1205,26 @@ def config_to_argparse_defaults(config):
 
     defaults["missing_modality"] = config.get("missing_modality", {"enabled": False})
     defaults["specialist"] = {"enabled": False, **config.get("specialist", {})}
+    if "t1c_recon_refine" in config:
+        defaults["t1c_recon_refine"] = {
+            "enabled": False,
+            "enable_t1c_reconstruction": True,
+            "enable_refinement": True,
+            "lambda_recon": 0.1,
+            "lambda_refine": 0.5,
+            "reconstruction_deep_supervision": True,
+            "reconstruction_loss_weights": {"low": 0.2, "mid": 0.3, "full": 0.5},
+            "freeze_pretrained_specialist": False,
+            "use_reconstruction_features_for_refinement": False,
+            "reconstruction_init_checkpoint": None,
+            **config["t1c_recon_refine"],
+        }
+    if "debug" in config:
+        defaults["debug"] = {
+            "debug_gradients": False,
+            "debug_parameter_updates": False,
+            **config["debug"],
+        }
     if "crop_sampling" in config:
         defaults["crop_sampling"] = {"enabled": False, **config["crop_sampling"]}
     if "lesion_presence" in config.get("specialist", {}):
@@ -1045,6 +1266,7 @@ def config_to_argparse_defaults(config):
     checkpoint = config.get("checkpoint", {})
     defaults["selection_condition"] = checkpoint.get("selection_condition", "all")
     defaults["selection_metric"] = checkpoint.get("selection_metric", "mean_dice")
+    defaults["selection_mode"] = checkpoint.get("selection_mode", "max")
     defaults["finetune"] = {"enabled": False, **config.get("finetune", {})}
     defaults["knowledge_distillation"] = {
         "enabled": False,

@@ -4,7 +4,8 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from monai.networks.blocks import PatchEmbed
+from monai.networks.blocks import PatchEmbed, UnetrUpBlock
+from monai.networks.blocks.dynunet_block import UnetOutBlock, UnetResBlock
 from monai.networks.nets import SwinUNETR
 
 
@@ -65,6 +66,156 @@ class LesionPresenceSwinUNETR(SwinUNETR):
         if len(captured) != 1:
             raise RuntimeError(f"Expected one deepest encoder feature, captured {len(captured)}")
         return logits, self.presence_head(captured[0])
+
+
+class T1cReconRefineSwinUNETR(SwinUNETR):
+    """Three-channel specialist with auxiliary T1c reconstruction and ET/TC refinement."""
+
+    allows_missing_compensation_weights = True
+    report_initialized_checkpoint_parameters = True
+    compensation_state_prefixes = ("t1c_decoder", "t1c_out_", "refinement_")
+
+    def __init__(
+        self,
+        *args,
+        enable_t1c_reconstruction=True,
+        enable_refinement=True,
+        reconstruction_deep_supervision=True,
+        use_reconstruction_features_for_refinement=False,
+        **kwargs,
+    ):
+        feature_size = kwargs.get("feature_size", 24)
+        super().__init__(*args, **kwargs)
+        self.enable_t1c_reconstruction = bool(enable_t1c_reconstruction)
+        self.enable_refinement = bool(enable_refinement)
+        self.reconstruction_deep_supervision = bool(reconstruction_deep_supervision)
+        self.use_reconstruction_features_for_refinement = bool(
+            use_reconstruction_features_for_refinement
+        )
+        if self.use_reconstruction_features_for_refinement and not (
+            self.enable_t1c_reconstruction and self.enable_refinement
+        ):
+            raise ValueError(
+                "Reconstruction-guided refinement requires both reconstruction and refinement"
+            )
+
+        if self.enable_t1c_reconstruction:
+            up_kwargs = dict(
+                spatial_dims=3,
+                kernel_size=3,
+                upsample_kernel_size=2,
+                norm_name="instance",
+                res_block=True,
+            )
+            self.t1c_decoder5 = UnetrUpBlock(
+                in_channels=feature_size * 16, out_channels=feature_size * 8, **up_kwargs
+            )
+            self.t1c_decoder4 = UnetrUpBlock(
+                in_channels=feature_size * 8, out_channels=feature_size * 4, **up_kwargs
+            )
+            self.t1c_decoder3 = UnetrUpBlock(
+                in_channels=feature_size * 4, out_channels=feature_size * 2, **up_kwargs
+            )
+            self.t1c_decoder2 = UnetrUpBlock(
+                in_channels=feature_size * 2, out_channels=feature_size, **up_kwargs
+            )
+            self.t1c_decoder1 = UnetrUpBlock(
+                in_channels=feature_size, out_channels=feature_size, **up_kwargs
+            )
+            self.t1c_out_low = UnetOutBlock(3, feature_size * 4, 1)
+            self.t1c_out_mid = UnetOutBlock(3, feature_size, 1)
+            self.t1c_out_full = UnetOutBlock(3, feature_size, 1)
+
+        if self.enable_refinement:
+            refinement_input_channels = feature_size + 3
+            if self.use_reconstruction_features_for_refinement:
+                refinement_input_channels += feature_size
+            self.refinement_block1 = UnetResBlock(
+                spatial_dims=3,
+                in_channels=refinement_input_channels,
+                out_channels=feature_size,
+                kernel_size=3,
+                stride=1,
+                norm_name="instance",
+            )
+            self.refinement_block2 = UnetResBlock(
+                spatial_dims=3,
+                in_channels=feature_size,
+                out_channels=feature_size,
+                kernel_size=3,
+                stride=1,
+                norm_name="instance",
+            )
+            self.refinement_out = UnetOutBlock(3, feature_size, 2)
+
+    def forward(self, x_in, return_aux=False, reconstruction_only=False, coarse_only=False):
+        # MONAI 1.1.0 SwinUNETR's encoder and segmentation decoder.
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+
+        dec3 = self.decoder5(dec4, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, enc2)
+        dec0 = self.decoder2(dec1, enc1)
+        high_resolution_feature = self.decoder1(dec0, enc0)
+        coarse_logits = self.out(high_resolution_feature)
+        if coarse_only:
+            return coarse_logits
+
+        reconstructions = {}
+        recon_full = None
+        reconstruction_features_required = (
+            return_aux
+            or reconstruction_only
+            or self.use_reconstruction_features_for_refinement
+        )
+        if self.enable_t1c_reconstruction and reconstruction_features_required:
+            recon3 = self.t1c_decoder5(dec4, hidden_states_out[3])
+            recon2 = self.t1c_decoder4(recon3, enc3)
+            recon1 = self.t1c_decoder3(recon2, enc2)
+            recon0 = self.t1c_decoder2(recon1, enc1)
+            recon_full = self.t1c_decoder1(recon0, enc0)
+            if return_aux or reconstruction_only:
+                reconstructions = {
+                    "low": self.t1c_out_low(recon2),
+                    "mid": self.t1c_out_mid(recon0),
+                    "full": self.t1c_out_full(recon_full),
+                }
+            if reconstruction_only:
+                return reconstructions["full"]
+        elif reconstruction_only:
+            raise RuntimeError("T1c reconstruction is disabled")
+
+        refined_logits = coarse_logits[:, (0, 2)]
+        if self.enable_refinement:
+            hierarchy_probabilities = torch.sigmoid(coarse_logits[:, (1, 0, 2)])
+            refinement_features = [high_resolution_feature]
+            if self.use_reconstruction_features_for_refinement:
+                refinement_features.append(recon_full)
+            refinement_features.append(hierarchy_probabilities)
+            refinement_input = torch.cat(refinement_features, dim=1)
+            correction = self.refinement_out(
+                self.refinement_block2(self.refinement_block1(refinement_input))
+            )
+            refined_logits = refined_logits + correction
+
+        final_logits = torch.cat(
+            (refined_logits[:, 0:1], coarse_logits[:, 1:2], refined_logits[:, 1:2]),
+            dim=1,
+        )
+        if not return_aux:
+            return final_logits
+        return {
+            "final_logits": final_logits,
+            "coarse_logits": coarse_logits,
+            "refined_tc_et_logits": refined_logits,
+            "t1c_reconstructions": reconstructions,
+            "t1c_reconstruction_feature": recon_full,
+        }
 
 
 class DeepFeatureCompensation(nn.Module):
@@ -700,6 +851,8 @@ def build_model(
     b6_enabled = b6_config.get("enabled", False) if b6 is None else b6
     presence_config = getattr(args, "lesion_presence", {"enabled": False})
     presence_enabled = presence_config.get("enabled", False)
+    recon_refine_config = getattr(args, "t1c_recon_refine", {"enabled": False})
+    recon_refine_enabled = recon_refine_config.get("enabled", False)
     if sum(bool(value) for value in (compensation_enabled, multi_enabled, cross_enabled, b6_enabled)) > 1:
         raise ValueError("B4c, B5, frozen cross-scale compensation, and B6a are mutually exclusive")
     if compensation_enabled:
@@ -724,6 +877,12 @@ def build_model(
         if any((compensation_enabled, multi_enabled, cross_enabled, b6_enabled)):
             raise ValueError("Lesion presence cannot be combined with compensation or B6")
         model_class = LesionPresenceSwinUNETR
+    if recon_refine_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("T1c reconstruction/refinement requires architecture='swinunetr'")
+        if presence_enabled or any((compensation_enabled, multi_enabled, cross_enabled, b6_enabled)):
+            raise ValueError("T1c reconstruction/refinement cannot be combined with other model variants")
+        model_class = T1cReconRefineSwinUNETR
     model_kwargs = dict(
         img_size=(args.roi_x, args.roi_y, args.roi_z),
         in_channels=args.in_channels,
@@ -741,6 +900,19 @@ def build_model(
         model_kwargs["hidden_channels"] = cross_config.get("hidden_channels", 48)
     if b6_enabled:
         model_kwargs["hidden_channels"] = b6_config.get("hidden_channels", [32, 32, 16])
+    if recon_refine_enabled:
+        model_kwargs.update(
+            enable_t1c_reconstruction=recon_refine_config.get(
+                "enable_t1c_reconstruction", True
+            ),
+            enable_refinement=recon_refine_config.get("enable_refinement", True),
+            reconstruction_deep_supervision=recon_refine_config.get(
+                "reconstruction_deep_supervision", True
+            ),
+            use_reconstruction_features_for_refinement=recon_refine_config.get(
+                "use_reconstruction_features_for_refinement", False
+            ),
+        )
     return model_class(**model_kwargs)
 
 

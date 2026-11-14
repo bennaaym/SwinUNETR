@@ -113,7 +113,7 @@ class RandETTCAwareCropd(Randomizable, MapTransform):
         return result
 
 
-def select_input_modalities(files, modalities):
+def select_input_modalities(files, modalities, expose_t1c_target=False):
     """Physically remove unrequested MRI files before MONAI builds the image tensor."""
     modalities = tuple(modalities)
     if len(modalities) != 3 or len(set(modalities)) != 3:
@@ -141,6 +141,10 @@ def select_input_modalities(files, modalities):
                 )
         new_item = deepcopy(item)
         new_item["image"] = [images[index] for index in indices]
+        if expose_t1c_target:
+            if excluded != ("t1c",):
+                raise ValueError("T1c reconstruction supervision requires a T1c-missing specialist")
+            new_item["t1c_target"] = images[_SOURCE_MODALITIES.index("t1c")]
         if any(f"-{excluded[0]}.nii.gz" in path for path in new_item["image"]):
             raise RuntimeError(f"Excluded modality {excluded[0]} remained in a specialist sample")
         selected.append(new_item)
@@ -270,19 +274,20 @@ def _union_sampling_label(label):
     return np.any(label != 0, axis=0, keepdims=True).astype(label.dtype)
 
 
-def _training_crop_transforms(args):
+def _training_crop_transforms(args, spatial_keys=None):
     roi = [args.roi_x, args.roi_y, args.roi_z]
+    spatial_keys = list(spatial_keys or ["image", "label"])
     sampling = getattr(args, "sampling", {})
     if sampling.get("strategy") != "tumor_aware":
         return [
             transforms.CropForegroundd(
-                keys=["image", "label"],
+                keys=spatial_keys,
                 source_key="image",
                 k_divisible=roi,
                 allow_smaller=True,
             ),
             transforms.RandSpatialCropd(
-                keys=["image", "label"], roi_size=roi, random_size=False
+                keys=spatial_keys, roi_size=roi, random_size=False
             ),
         ]
 
@@ -290,13 +295,13 @@ def _training_crop_transforms(args):
         transforms.CopyItemsd(keys="label", names="sampling_label"),
         transforms.Lambdad(keys="sampling_label", func=_union_sampling_label),
         transforms.CropForegroundd(
-            keys=["image", "label", "sampling_label"],
+            keys=[*spatial_keys, "sampling_label"],
             source_key="image",
             k_divisible=roi,
             allow_smaller=True,
         ),
         transforms.RandCropByPosNegLabeld(
-            keys=["image", "label", "sampling_label"],
+            keys=[*spatial_keys, "sampling_label"],
             label_key="sampling_label",
             spatial_size=roi,
             pos=float(sampling["pos"]),
@@ -314,6 +319,10 @@ def get_loader(args):
     train_files, validation_files = datafold_read(datalist=datalist_json, basedir=data_dir, fold=args.fold)
     specialist = getattr(args, "specialist", {"enabled": False})
     specialist_enabled = specialist.get("enabled", False)
+    recon_refine = getattr(args, "t1c_recon_refine", {})
+    reconstruction_enabled = recon_refine.get("enabled", False) and recon_refine.get(
+        "enable_t1c_reconstruction", False
+    )
     train_folds = sorted({item["fold"] for item in train_files if "fold" in item})
     validation_folds = sorted({item["fold"] for item in validation_files if "fold" in item})
     if validation_folds != [args.fold]:
@@ -342,25 +351,38 @@ def get_loader(args):
                 f"got {train_folds} and {validation_folds}"
             )
         modalities = specialist["input_modalities"]
-        train_files = select_input_modalities(train_files, modalities)
-        validation_files = select_input_modalities(validation_files, modalities)
+        train_files = select_input_modalities(
+            train_files, modalities, expose_t1c_target=reconstruction_enabled
+        )
+        validation_files = select_input_modalities(
+            validation_files, modalities, expose_t1c_target=reconstruction_enabled
+        )
         if getattr(args, "rank", 0) == 0:
             print(f"3-channel {specialist['excluded_modality']}-missing specialist enabled")
             print("Input modalities:", modalities)
             print("Input channels: 3")
             print(f"{specialist['excluded_modality']} excluded from model input")
     label_transform = _brats_label_transform(getattr(args, "dataset", "brats2021"))
+    image_keys = ["image", "t1c_target"] if reconstruction_enabled else ["image"]
+    load_keys = [*image_keys, "label"]
+    spatial_keys = [*image_keys, "label"]
+    target_channel_transform = (
+        [transforms.EnsureChannelFirstd(keys="t1c_target", channel_dim="no_channel")]
+        if reconstruction_enabled
+        else []
+    )
     crop_sampling = getattr(args, "crop_sampling", {"enabled": False})
     if crop_sampling.get("enabled", False):
         roi = [args.roi_x, args.roi_y, args.roi_z]
         training_prefix = [
-            transforms.LoadImaged(keys=["image", "label"]),
+            transforms.LoadImaged(keys=load_keys),
             transforms.EnsureChannelFirstd(keys="label", channel_dim="no_channel"),
+            *target_channel_transform,
             transforms.CropForegroundd(
-                keys=["image", "label"], source_key="image", k_divisible=roi, allow_smaller=True
+                keys=spatial_keys, source_key="image", k_divisible=roi, allow_smaller=True
             ),
             RandETTCAwareCropd(
-                keys=["image", "label"],
+                keys=spatial_keys,
                 label_key="label",
                 spatial_size=roi,
                 ratios={
@@ -373,37 +395,40 @@ def get_loader(args):
         ]
     else:
         training_prefix = [
-            transforms.LoadImaged(keys=["image", "label"]),
+            transforms.LoadImaged(keys=load_keys),
+            *target_channel_transform,
             label_transform,
-            *_training_crop_transforms(args),
+            *_training_crop_transforms(args, spatial_keys=spatial_keys),
         ]
     train_transform = transforms.Compose(
         [
             *training_prefix,
-            transforms.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
-            transforms.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
-            transforms.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
-            transforms.NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
-            transforms.RandScaleIntensityd(keys="image", factors=0.1, prob=1.0),
-            transforms.RandShiftIntensityd(keys="image", offsets=0.1, prob=1.0),
-            transforms.ToTensord(keys=["image", "label"]),
+            transforms.RandFlipd(keys=spatial_keys, prob=0.5, spatial_axis=0),
+            transforms.RandFlipd(keys=spatial_keys, prob=0.5, spatial_axis=1),
+            transforms.RandFlipd(keys=spatial_keys, prob=0.5, spatial_axis=2),
+            transforms.NormalizeIntensityd(keys=image_keys, nonzero=True, channel_wise=True),
+            transforms.RandScaleIntensityd(keys=image_keys, factors=0.1, prob=1.0),
+            transforms.RandShiftIntensityd(keys=image_keys, offsets=0.1, prob=1.0),
+            transforms.ToTensord(keys=load_keys),
         ]
     )
     val_transform = transforms.Compose(
         [
-            transforms.LoadImaged(keys=["image", "label"]),
+            transforms.LoadImaged(keys=load_keys),
+            *target_channel_transform,
             label_transform,
-            transforms.NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
-            transforms.ToTensord(keys=["image", "label"]),
+            transforms.NormalizeIntensityd(keys=image_keys, nonzero=True, channel_wise=True),
+            transforms.ToTensord(keys=load_keys),
         ]
     )
 
     test_transform = transforms.Compose(
         [
-            transforms.LoadImaged(keys=["image", "label"]),
+            transforms.LoadImaged(keys=load_keys),
+            *target_channel_transform,
             label_transform,
-            transforms.NormalizeIntensityd(keys="image", nonzero=True, channel_wise=True),
-            transforms.ToTensord(keys=["image", "label"]),
+            transforms.NormalizeIntensityd(keys=image_keys, nonzero=True, channel_wise=True),
+            transforms.ToTensord(keys=load_keys),
         ]
     )
 

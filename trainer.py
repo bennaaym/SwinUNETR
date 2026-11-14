@@ -164,6 +164,67 @@ def _assert_specialist_output(logits, args):
         )
 
 
+def _diagnostic_parameter_groups(model):
+    """Group major modules without changing optimizer ownership or model structure."""
+    groups = {
+        "encoder": [],
+        "segmentation_decoder": [],
+        "segmentation_head": [],
+        "reconstruction_decoder": [],
+        "refinement": [],
+    }
+    for name, parameter in model.named_parameters():
+        normalized = name.removeprefix("module.")
+        if normalized.startswith(("swinViT.", "encoder1.", "encoder2.", "encoder3.", "encoder4.", "encoder10.")):
+            groups["encoder"].append((normalized, parameter))
+        elif normalized.startswith(("decoder1.", "decoder2.", "decoder3.", "decoder4.", "decoder5.")):
+            groups["segmentation_decoder"].append((normalized, parameter))
+        elif normalized.startswith("out."):
+            groups["segmentation_head"].append((normalized, parameter))
+        elif normalized.startswith(("t1c_decoder", "t1c_out_")):
+            groups["reconstruction_decoder"].append((normalized, parameter))
+        elif normalized.startswith("refinement_"):
+            groups["refinement"].append((normalized, parameter))
+    return groups
+
+
+def _gradient_group_norms(groups):
+    norms = {}
+    for name, parameters in groups.items():
+        squared = sum(
+            float(parameter.grad.detach().float().square().sum().item())
+            for _parameter_name, parameter in parameters
+            if parameter.grad is not None
+        )
+        norms[name] = squared ** 0.5 if parameters else None
+    return norms
+
+
+def _sample_parameter_groups(groups, sample_size=4096):
+    return {
+        group: {
+            name: parameter.detach().flatten()[:sample_size].float().cpu().clone()
+            for name, parameter in parameters
+        }
+        for group, parameters in groups.items()
+        if parameters
+    }
+
+
+def _relative_group_updates(groups, before, sample_size=4096):
+    updates = {}
+    for group, snapshots in before.items():
+        current = dict(groups[group])
+        delta_squared = 0.0
+        baseline_squared = 0.0
+        for name, old_value in snapshots.items():
+            new_value = current[name].detach().flatten()[:sample_size].float().cpu()
+            delta_squared += float((new_value - old_value).square().sum().item())
+            baseline_squared += float(old_value.square().sum().item())
+        updates[group] = delta_squared ** 0.5 / (baseline_squared ** 0.5 + 1e-12)
+    return updates
+
+
 def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teacher=None):
     model.train()
     if teacher is not None:
@@ -180,6 +241,11 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     run_presence_loss = AverageMeter()
     run_presence_et_accuracy = AverageMeter()
     run_presence_tc_accuracy = AverageMeter()
+    run_coarse_seg_loss = AverageMeter()
+    run_refine_loss = AverageMeter()
+    run_reconstruction_loss = AverageMeter()
+    run_weighted_refine_loss = AverageMeter()
+    run_weighted_reconstruction_loss = AverageMeter()
     run_scale_delta_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
     run_scale_weighted_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
     run_zero_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
@@ -211,6 +277,50 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     b6_enabled = b6_config.get("enabled", False)
     presence_config = getattr(args, "lesion_presence", {"enabled": False})
     presence_enabled = presence_config.get("enabled", False)
+    recon_refine_config = getattr(args, "t1c_recon_refine", {"enabled": False})
+    recon_refine_enabled = recon_refine_config.get("enabled", False)
+    reconstruction_enabled = recon_refine_enabled and recon_refine_config.get(
+        "enable_t1c_reconstruction", False
+    )
+    refinement_enabled = recon_refine_enabled and recon_refine_config.get(
+        "enable_refinement", False
+    )
+    freeze_pretrained_specialist = recon_refine_enabled and recon_refine_config.get(
+        "freeze_pretrained_specialist", False
+    )
+    if freeze_pretrained_specialist:
+        unwrapped_model = model.module if hasattr(model, "module") else model
+        for module_name in (
+            "swinViT",
+            "encoder1",
+            "encoder2",
+            "encoder3",
+            "encoder4",
+            "encoder10",
+            "decoder1",
+            "decoder2",
+            "decoder3",
+            "decoder4",
+            "decoder5",
+            "out",
+        ):
+            getattr(unwrapped_model, module_name).eval()
+    debug_config = getattr(args, "debug", {})
+    diagnostic_groups = _diagnostic_parameter_groups(model) if recon_refine_enabled else {}
+    parameter_snapshot = (
+        _sample_parameter_groups(diagnostic_groups)
+        if debug_config.get("debug_parameter_updates", False)
+        else None
+    )
+    gradient_norms = None
+    frozen_update_snapshot = None
+    if freeze_pretrained_specialist and not getattr(args, "_frozen_update_verified", False):
+        frozen_update_snapshot = _sample_parameter_groups(
+            {
+                name: diagnostic_groups[name]
+                for name in ("encoder", "segmentation_decoder", "segmentation_head")
+            }
+        )
     b6_batches = 0
     run_b6_dice = AverageMeter()
     run_b6_bce = AverageMeter()
@@ -268,7 +378,12 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                     ettc_actual_counts[actual] += 1
                     if transition != "none":
                         fallback_transition_counts[transition] += 1
+        t1c_target = batch_data.get("t1c_target") if isinstance(batch_data, dict) else None
         x_full, target = data.cuda(args.rank), target.cuda(args.rank)
+        if reconstruction_enabled:
+            if t1c_target is None:
+                raise RuntimeError("T1c reconstruction training requires batch['t1c_target']")
+            t1c_target = t1c_target.cuda(args.rank)
         _assert_specialist_tensor(x_full, args)
         if tumor_sampling:
             batch_crop_counts = torch.stack(
@@ -284,10 +399,12 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         # selection then asks MetaTensor to decollate advanced-index metadata,
         # which can fail. Transforms are complete here and KD does not consume
         # spatial metadata, so unwrap only the KD path; legacy runs are untouched.
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled) and isinstance(x_full, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled) and isinstance(x_full, MetaTensor):
             x_full = x_full.as_tensor()
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled) and isinstance(target, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled) and isinstance(target, MetaTensor):
             target = target.as_tensor()
+        if reconstruction_enabled and isinstance(t1c_target, MetaTensor):
+            t1c_target = t1c_target.as_tensor()
         data, batch_mask_counts, sample_masks = apply_random_modality_mask(
             x_full, getattr(args, "missing_modality", {"enabled": False}), return_mask=True
         )
@@ -310,7 +427,11 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             compensation_state = None
             correction_state = None
             presence_logits = None
-            if presence_enabled:
+            recon_refine_outputs = None
+            if recon_refine_enabled:
+                recon_refine_outputs = model(data, return_aux=True)
+                logits = recon_refine_outputs["final_logits"]
+            elif presence_enabled:
                 logits, presence_logits = model(data, return_presence=True)
             elif b6_enabled and kd_active.any():
                 logits, correction_state = model(
@@ -329,7 +450,42 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             else:
                 logits = model(data)
             _assert_specialist_output(logits, args)
-            if b6_enabled:
+            coarse_seg_loss = logits.new_zeros(())
+            refine_loss = logits.new_zeros(())
+            reconstruction_loss = logits.new_zeros(())
+            if recon_refine_enabled:
+                coarse_seg_loss = loss_func(recon_refine_outputs["coarse_logits"], target)
+                if refinement_enabled:
+                    refine_loss = loss_func(
+                        recon_refine_outputs["refined_tc_et_logits"], target[:, (0, 2)]
+                    )
+                if reconstruction_enabled:
+                    reconstructions = recon_refine_outputs["t1c_reconstructions"]
+                    if recon_refine_config.get("reconstruction_deep_supervision", True):
+                        reconstruction_weights = recon_refine_config["reconstruction_loss_weights"]
+                        for scale in ("low", "mid", "full"):
+                            prediction = reconstructions[scale]
+                            resized_target = F.interpolate(
+                                t1c_target,
+                                size=prediction.shape[2:],
+                                mode="trilinear",
+                                align_corners=False,
+                            )
+                            reconstruction_loss = reconstruction_loss + float(
+                                reconstruction_weights[scale]
+                            ) * F.l1_loss(prediction, resized_target)
+                    else:
+                        reconstruction_loss = F.l1_loss(reconstructions["full"], t1c_target)
+                weighted_refine_loss = float(recon_refine_config["lambda_refine"]) * refine_loss
+                weighted_reconstruction_loss = (
+                    float(recon_refine_config["lambda_recon"]) * reconstruction_loss
+                )
+                segmentation_loss = coarse_seg_loss
+                if freeze_pretrained_specialist:
+                    loss = weighted_refine_loss + weighted_reconstruction_loss
+                else:
+                    loss = coarse_seg_loss + weighted_refine_loss + weighted_reconstruction_loss
+            elif b6_enabled:
                 if not kd_active.all() or correction_state is None:
                     raise RuntimeError("B6a training batches must be 100% exact no-T1c")
                 segmentation_loss, b6_losses = b6_segmentation_loss(
@@ -343,7 +499,8 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                 b6_batches += 1
             else:
                 segmentation_loss = loss_func(logits, target)
-            loss = segmentation_loss
+            if not recon_refine_enabled:
+                loss = segmentation_loss
             presence_loss = logits.new_zeros(())
             presence_correct = None
             if presence_enabled:
@@ -596,10 +753,69 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                 loss = segmentation_loss + weighted_delta_loss
                 student_feature_shape = student_shapes
                 teacher_feature_shape = teacher_shapes
+        if (
+            freeze_pretrained_specialist
+            and recon_refine_config.get("use_reconstruction_features_for_refinement", False)
+            and not getattr(args, "_reconstruction_refinement_path_verified", False)
+        ):
+            reconstruction_parameters = [
+                parameter
+                for _name, parameter in diagnostic_groups["reconstruction_decoder"]
+                if parameter.requires_grad
+            ]
+            refinement_to_reconstruction_grads = torch.autograd.grad(
+                weighted_refine_loss,
+                reconstruction_parameters,
+                retain_graph=True,
+                allow_unused=True,
+            )
+            if not any(gradient is not None for gradient in refinement_to_reconstruction_grads):
+                raise RuntimeError(
+                    "Refinement loss does not reach the reconstruction decoder feature path"
+                )
+            if args.rank == 0:
+                print("Refinement-to-reconstruction gradient path: VERIFIED")
+            args._reconstruction_refinement_path_verified = True
         if args.amp:
             scaler.scale(loss).backward()
         else:
             loss.backward()
+        if (
+            recon_refine_enabled
+            and debug_config.get("debug_gradients", False)
+            and gradient_norms is None
+        ):
+            if args.amp:
+                scaler.unscale_(optimizer)
+            gradient_norms = _gradient_group_norms(diagnostic_groups)
+        if freeze_pretrained_specialist and not getattr(
+            args, "_frozen_gradient_verified", False
+        ):
+            frozen_groups = ("encoder", "segmentation_decoder", "segmentation_head")
+            for group in frozen_groups:
+                if any(parameter.grad is not None for _name, parameter in diagnostic_groups[group]):
+                    raise RuntimeError(f"Frozen specialist group '{group}' received gradients")
+            active_groups = []
+            if reconstruction_enabled:
+                active_groups.append("reconstruction_decoder")
+            if refinement_enabled:
+                active_groups.append("refinement")
+            for active_group in active_groups:
+                if not any(
+                    parameter.grad is not None
+                    for _name, parameter in diagnostic_groups[active_group]
+                ):
+                    raise RuntimeError(f"Trainable group '{active_group}' received no gradients")
+            if args.rank == 0:
+                print("Frozen-gradient verification:")
+                for group in frozen_groups:
+                    print(f"  {group}: OK (no gradients)")
+                for group in ("reconstruction_decoder", "refinement"):
+                    if group in active_groups:
+                        print(f"  {group}: gradients present")
+                    else:
+                        print(f"  {group}: disabled")
+            args._frozen_gradient_verified = True
         if cross_segmentation_only and kd_active.any():
             unwrapped = model.module if hasattr(model, "module") else model
             compensator_ids = {
@@ -638,6 +854,16 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         else:
             run_loss.update(loss.item(), n=args.batch_size)
         run_seg_loss.update(segmentation_loss.item(), n=data.shape[0])
+        if recon_refine_enabled:
+            run_coarse_seg_loss.update(coarse_seg_loss.item(), n=data.shape[0])
+            if refinement_enabled:
+                run_refine_loss.update(refine_loss.item(), n=data.shape[0])
+                run_weighted_refine_loss.update(weighted_refine_loss.item(), n=data.shape[0])
+            if reconstruction_enabled:
+                run_reconstruction_loss.update(reconstruction_loss.item(), n=data.shape[0])
+                run_weighted_reconstruction_loss.update(
+                    weighted_reconstruction_loss.item(), n=data.shape[0]
+                )
         if presence_enabled:
             run_presence_loss.update(presence_loss.item(), n=data.shape[0])
             run_presence_et_accuracy.update(
@@ -681,7 +907,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                         relative_reductions[scale].item(), n=active_samples
                     )
         if args.rank == 0:
-            if getattr(args, "finetune", {}).get("enabled", False) or b6_enabled:
+            if getattr(args, "finetune", {}).get("enabled", False) or b6_enabled or recon_refine_enabled:
                 fields = [
                     "Epoch {}/{} {}/{}".format(epoch, args.max_epochs, idx, len(loader)),
                     "seg_loss: {:.4f}".format(segmentation_loss.item()),
@@ -783,6 +1009,39 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                             ),
                         ]
                     )
+                if recon_refine_enabled:
+                    fields.append(
+                        "coarse_seg_loss: {:.4f}{}".format(
+                            coarse_seg_loss.item(),
+                            " diagnostic_only" if freeze_pretrained_specialist else "",
+                        )
+                    )
+                    if refinement_enabled:
+                        fields.extend(
+                            [
+                                "refine_loss: {:.4f}".format(refine_loss.item()),
+                                "weighted_refine_loss: {:.4f}".format(
+                                    weighted_refine_loss.item()
+                                ),
+                            ]
+                        )
+                    else:
+                        fields.append("refine_loss: disabled")
+                        fields.append("weighted_refine_loss: disabled")
+                    if reconstruction_enabled:
+                        fields.extend(
+                            [
+                                "reconstruction_loss: {:.4f}".format(
+                                    reconstruction_loss.item()
+                                ),
+                                "weighted_reconstruction_loss: {:.4f}".format(
+                                    weighted_reconstruction_loss.item()
+                                ),
+                            ]
+                        )
+                    else:
+                        fields.append("reconstruction_loss: disabled")
+                        fields.append("weighted_reconstruction_loss: disabled")
                 fields.extend(
                     [
                         "total_loss: {:.4f}".format(loss.item()),
@@ -914,6 +1173,48 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             print("  L_delta={:.6f}".format(run_delta_loss.avg))
             print("  0.1*L_delta={:.6f}".format(run_weighted_delta_loss.avg))
         print("  total_loss={:.6f} lr={:.8g}".format(run_loss.avg, optimizer.param_groups[0]["lr"]))
+    parameter_updates = None
+    if parameter_snapshot is not None:
+        parameter_updates = _relative_group_updates(diagnostic_groups, parameter_snapshot)
+    if frozen_update_snapshot is not None:
+        frozen_updates = _relative_group_updates(diagnostic_groups, frozen_update_snapshot)
+        if any(value != 0.0 for value in frozen_updates.values()):
+            raise RuntimeError(
+                "Frozen specialist parameters changed: {}".format(frozen_updates)
+            )
+        if args.rank == 0:
+            print("Frozen parameter update check: PASS")
+        args._frozen_update_verified = True
+    if recon_refine_enabled and args.rank == 0:
+        print("Reconstruction/refinement epoch summary:")
+        print("  mean_total_loss={:.6f}".format(run_loss.avg))
+        print("  mean_coarse_seg_loss={:.6f}".format(run_coarse_seg_loss.avg))
+        if freeze_pretrained_specialist:
+            print("  coarse_seg_loss_status=diagnostic_only")
+        if refinement_enabled:
+            print("  mean_refine_loss={:.6f}".format(run_refine_loss.avg))
+            print("  mean_weighted_refine_loss={:.6f}".format(run_weighted_refine_loss.avg))
+        else:
+            print("  mean_refine_loss=disabled")
+            print("  mean_weighted_refine_loss=disabled")
+        if reconstruction_enabled:
+            print("  mean_reconstruction_loss={:.6f}".format(run_reconstruction_loss.avg))
+            print(
+                "  mean_weighted_reconstruction_loss={:.6f}".format(
+                    run_weighted_reconstruction_loss.avg
+                )
+            )
+        else:
+            print("  mean_reconstruction_loss=disabled")
+            print("  mean_weighted_reconstruction_loss=disabled")
+        if gradient_norms is not None:
+            print("Gradient diagnostics:")
+            for group, value in gradient_norms.items():
+                print("  {}_grad_norm={}".format(group, "disabled" if value is None else f"{value:.6e}"))
+        if parameter_updates is not None:
+            print("Parameter update diagnostics (sampled):")
+            for group, value in parameter_updates.items():
+                print("  {}_relative_update={:.6e}".format(group, value))
     if teacher is not None:
         if any(parameter.requires_grad or parameter.grad is not None for parameter in teacher.parameters()):
             raise RuntimeError("Frozen KD teacher acquired gradients")
@@ -927,6 +1228,19 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         raise RuntimeError("B6a objective produced no correction-head gradients during the epoch")
     args._last_train_metrics = {
         "segmentation_loss": float(run_seg_loss.avg),
+        "coarse_seg_loss": float(run_coarse_seg_loss.avg),
+        "refine_loss": float(run_refine_loss.avg) if refinement_enabled else None,
+        "reconstruction_loss": (
+            float(run_reconstruction_loss.avg) if reconstruction_enabled else None
+        ),
+        "weighted_refine_loss": (
+            float(run_weighted_refine_loss.avg) if refinement_enabled else None
+        ),
+        "weighted_reconstruction_loss": (
+            float(run_weighted_reconstruction_loss.avg) if reconstruction_enabled else None
+        ),
+        "gradient_norms": gradient_norms,
+        "parameter_updates": parameter_updates,
         "kd_loss": float(run_kd_loss.avg),
         "weighted_kd_loss": float(run_weighted_kd_loss.avg),
         "feature_kd_loss": float(run_feature_kd_loss.avg),
@@ -1007,6 +1321,13 @@ def val_epoch(
     model.eval()
     start_time = time.time()
     run_acc = AverageMeter()
+    run_coarse_acc = AverageMeter()
+    run_reconstruction_mae = AverageMeter()
+    recon_refine_config = getattr(args, "t1c_recon_refine", {})
+    recon_refine_enabled = recon_refine_config.get("enabled", False)
+    reconstruction_enabled = recon_refine_enabled and recon_refine_config.get(
+        "enable_t1c_reconstruction", False
+    )
 
     with torch.no_grad():
         for idx, batch_data in enumerate(loader):
@@ -1021,6 +1342,23 @@ def val_epoch(
                     logits = model_inferer(data, modality_mask=mask)
                 else:
                     logits = model_inferer(data)
+                if recon_refine_enabled:
+                    coarse_logits = model_inferer(data, coarse_only=True)
+                if reconstruction_enabled:
+                    if "t1c_target" not in batch_data:
+                        raise RuntimeError("T1c reconstruction validation requires t1c_target")
+                    t1c_reconstruction = model_inferer(data, reconstruction_only=True)
+                    t1c_target = batch_data["t1c_target"].cuda(args.rank)
+                    reconstruction_mae = F.l1_loss(t1c_reconstruction, t1c_target)
+                    if args.distributed:
+                        mae_values = distributed_all_gather(
+                            [reconstruction_mae],
+                            out_numpy=True,
+                            is_valid=idx < loader.sampler.valid_length,
+                        )[0]
+                        run_reconstruction_mae.update(float(np.mean(mae_values)))
+                    else:
+                        run_reconstruction_mae.update(reconstruction_mae.item())
             _assert_specialist_output(logits, args)
             val_labels_list = decollate_batch(target)
             val_outputs_list = decollate_batch(logits)
@@ -1037,6 +1375,29 @@ def val_epoch(
                     run_acc.update(al, n=nl)
             else:
                 run_acc.update(acc.cpu().numpy(), n=not_nans.cpu().numpy())
+            if recon_refine_enabled:
+                coarse_outputs_list = decollate_batch(coarse_logits)
+                coarse_output_convert = [
+                    post_pred(post_sigmoid(prediction)) for prediction in coarse_outputs_list
+                ]
+                acc_func.reset()
+                acc_func(y_pred=coarse_output_convert, y=val_labels_list)
+                coarse_acc, coarse_not_nans = acc_func.aggregate()
+                coarse_acc = coarse_acc.cuda(args.rank)
+                if args.distributed:
+                    coarse_acc_list, coarse_not_nans_list = distributed_all_gather(
+                        [coarse_acc, coarse_not_nans],
+                        out_numpy=True,
+                        is_valid=idx < loader.sampler.valid_length,
+                    )
+                    for gathered_acc, gathered_not_nans in zip(
+                        coarse_acc_list, coarse_not_nans_list
+                    ):
+                        run_coarse_acc.update(gathered_acc, n=gathered_not_nans)
+                else:
+                    run_coarse_acc.update(
+                        coarse_acc.cpu().numpy(), n=coarse_not_nans.cpu().numpy()
+                    )
 
             if args.rank == 0:
                 Dice_TC = run_acc.avg[0]
@@ -1054,6 +1415,14 @@ def val_epoch(
                 )
             start_time = time.time()
 
+    if recon_refine_enabled:
+        if not hasattr(args, "_validation_coarse_results"):
+            args._validation_coarse_results = {}
+        args._validation_coarse_results[condition_name] = run_coarse_acc.avg
+    if reconstruction_enabled:
+        if not hasattr(args, "_validation_reconstruction_mae"):
+            args._validation_reconstruction_mae = {}
+        args._validation_reconstruction_mae[condition_name] = float(run_reconstruction_mae.avg)
     return run_acc.avg
 
 
@@ -1088,6 +1457,7 @@ def _primary_checkpoint_filename(args):
             "et_tc_mean": "best_et_tc.pt",
             "wt_dice": "best_wt.pt",
             "mean_dice": "best_mean_dice.pt",
+            "reconstruction_mae": "best_reconstruction.pt",
         }[getattr(args, "selection_metric", "et_tc_mean")]
     if getattr(args, "b6", {}).get("enabled", False):
         return "best_b6.pt"
@@ -1114,15 +1484,29 @@ def _selection_metric_label(selection_metric):
         "et_tc_mean": "ET/TC mean",
         "wt_dice": "WT Dice",
         "mean_dice": "mean Dice",
+        "reconstruction_mae": "reconstruction MAE",
     }[selection_metric]
 
 
-def _selected_validation_mean(results, selection_condition, current_best, selection_metric="mean_dice"):
+def _selected_validation_mean(
+    results,
+    selection_condition,
+    current_best,
+    selection_metric="mean_dice",
+    auxiliary_value=None,
+    selection_mode="max",
+):
     """Return the configured selection score and whether it improves the best."""
     if selection_condition not in results:
         raise KeyError(f"Validation did not produce selection condition '{selection_condition}'")
-    value = _selection_score(results[selection_condition], selection_metric)
-    return value, value > current_best
+    value = (
+        float(auxiliary_value)
+        if selection_metric == "reconstruction_mae" and auxiliary_value is not None
+        else _selection_score(results[selection_condition], selection_metric)
+    )
+    if selection_metric == "reconstruction_mae" and auxiliary_value is None:
+        raise ValueError("reconstruction_mae selection requires a validation reconstruction MAE")
+    return value, value < current_best if selection_mode == "min" else value > current_best
 
 
 def validate_modality_conditions(
@@ -1131,6 +1515,8 @@ def validate_modality_conditions(
     if conditions is None:
         conditions = _post_training_validation_conditions(args)
     results = {}
+    args._validation_reconstruction_mae = {}
+    args._validation_coarse_results = {}
     for name, mask in conditions:
         results[name] = val_epoch(
             model,
@@ -1153,6 +1539,10 @@ def _metrics_record(
     include_b6_score=False,
     include_selection_score=False,
     selection_metric="et_tc_mean",
+    reconstruction_mae=None,
+    coarse_results=None,
+    recon_refine_config=None,
+    learning_rate=None,
 ):
     record = {"epoch": epoch}
     for name, values in results.items():
@@ -1170,7 +1560,61 @@ def _metrics_record(
         ) / 2.0
     if include_selection_score and "all" in results:
         record["selection_metric"] = selection_metric
-        record["selection_score"] = _selection_score(results["all"], selection_metric)
+        record["selection_score"] = (
+            float(reconstruction_mae)
+            if selection_metric == "reconstruction_mae" and reconstruction_mae is not None
+            else _selection_score(results["all"], selection_metric)
+        )
+        if selection_metric == "et_tc_mean":
+            record["ET_TC_selection_score"] = record["selection_score"]
+    if reconstruction_mae is not None:
+        record["reconstruction_MAE"] = float(reconstruction_mae)
+    recon_refine_config = recon_refine_config or {}
+    if recon_refine_config.get("enabled", False) and "all" in results:
+        final_values = results["all"]
+        coarse_values = (coarse_results or {}).get("all")
+
+        def region_record(values):
+            return {
+                "ET": float(values[_REGION_CHANNELS["et"]]),
+                "TC": float(values[_REGION_CHANNELS["tc"]]),
+                "WT": float(values[_REGION_CHANNELS["wt"]]),
+                "mean": float(np.mean(values)),
+                "ET_TC_mean": _selection_score(values, "et_tc_mean"),
+            }
+
+        record["learning_rate"] = learning_rate
+        record["coarse"] = region_record(coarse_values) if coarse_values is not None else None
+        record["final"] = region_record(final_values)
+        record["refined"] = (
+            {
+                "ET": record["final"]["ET"],
+                "TC": record["final"]["TC"],
+                "ET_TC_mean": record["final"]["ET_TC_mean"],
+            }
+            if recon_refine_config.get("enable_refinement", False)
+            else None
+        )
+        record["reconstruction_MAE"] = (
+            float(reconstruction_mae) if reconstruction_mae is not None else None
+        )
+        record["freeze_pretrained_specialist"] = bool(
+            recon_refine_config.get("freeze_pretrained_specialist", False)
+        )
+        record["selection_metric"] = selection_metric
+        record["selection_score"] = (
+            record["reconstruction_MAE"]
+            if selection_metric == "reconstruction_mae"
+            else record["final"]["ET_TC_mean"]
+        )
+        if record["refined"] is not None and record["coarse"] is not None:
+            record["refinement_deltas"] = {
+                "ET": record["refined"]["ET"] - record["coarse"]["ET"],
+                "TC": record["refined"]["TC"] - record["coarse"]["TC"],
+                "ET_TC_mean": (
+                    record["refined"]["ET_TC_mean"] - record["coarse"]["ET_TC_mean"]
+                ),
+            }
     return record
 
 
@@ -1187,6 +1631,99 @@ def _log_validation_summary(epoch, results, args):
                 np.mean(values),
             )
         )
+    recon_config = getattr(args, "t1c_recon_refine", {})
+    if recon_config.get("enabled", False) and "all" in results:
+        final_values = results["all"]
+        coarse_values = getattr(args, "_validation_coarse_results", {}).get("all")
+        final_score = _selection_score(final_values, "et_tc_mean")
+        print("Validation epoch {}".format(epoch))
+        if coarse_values is not None:
+            coarse_score = _selection_score(coarse_values, "et_tc_mean")
+            print("COARSE")
+            print("  ET: {:.6f}".format(coarse_values[_REGION_CHANNELS["et"]]))
+            print("  TC: {:.6f}".format(coarse_values[_REGION_CHANNELS["tc"]]))
+            print("  WT: {:.6f}".format(coarse_values[_REGION_CHANNELS["wt"]]))
+            print("  mean: {:.6f}".format(float(np.mean(coarse_values))))
+            print("  ET_TC_mean: {:.6f}".format(coarse_score))
+        if recon_config.get("enable_refinement", False):
+            print("REFINED")
+            print("  ET: {:.6f}".format(final_values[_REGION_CHANNELS["et"]]))
+            print("  TC: {:.6f}".format(final_values[_REGION_CHANNELS["tc"]]))
+            print("  ET_TC_mean: {:.6f}".format(final_score))
+            if coarse_values is not None:
+                print("Refinement deltas:")
+                print(
+                    "  ET: {:+.6f}".format(
+                        final_values[_REGION_CHANNELS["et"]]
+                        - coarse_values[_REGION_CHANNELS["et"]]
+                    )
+                )
+                print(
+                    "  TC: {:+.6f}".format(
+                        final_values[_REGION_CHANNELS["tc"]]
+                        - coarse_values[_REGION_CHANNELS["tc"]]
+                    )
+                )
+                print("  ET_TC_mean: {:+.6f}".format(final_score - coarse_score))
+        print("FINAL")
+        print("  ET: {:.6f}".format(final_values[_REGION_CHANNELS["et"]]))
+        print("  TC: {:.6f}".format(final_values[_REGION_CHANNELS["tc"]]))
+        print("  WT: {:.6f}".format(final_values[_REGION_CHANNELS["wt"]]))
+        print("  mean: {:.6f}".format(float(np.mean(final_values))))
+        print("  ET_TC_mean: {:.6f}".format(final_score))
+        baseline = recon_config.get("baseline_metrics")
+        if baseline:
+            print("Baseline deltas:")
+            print("  delta_ET_vs_baseline: {:+.6f}".format(final_values[2] - baseline["ET"]))
+            print("  delta_TC_vs_baseline: {:+.6f}".format(final_values[0] - baseline["TC"]))
+            print("  delta_WT_vs_baseline: {:+.6f}".format(final_values[1] - baseline["WT"]))
+            print(
+                "  delta_vs_baseline_ET_TC: {:+.6f}".format(
+                    final_score - baseline["ET_TC_mean"]
+                )
+            )
+            if recon_config.get("freeze_pretrained_specialist", False) and coarse_values is not None:
+                print("Frozen coarse baseline consistency:")
+                print(
+                    "  coarse_delta_ET_vs_baseline: {:+.6f}".format(
+                        coarse_values[2] - baseline["ET"]
+                    )
+                )
+                print(
+                    "  coarse_delta_TC_vs_baseline: {:+.6f}".format(
+                        coarse_values[0] - baseline["TC"]
+                    )
+                )
+                print(
+                    "  coarse_delta_WT_vs_baseline: {:+.6f}".format(
+                        coarse_values[1] - baseline["WT"]
+                    )
+                )
+                print(
+                    "  coarse_delta_ET_TC_vs_baseline: {:+.6f}".format(
+                        coarse_score - baseline["ET_TC_mean"]
+                    )
+                )
+                print(
+                    "  final_delta_ET_vs_baseline: {:+.6f}".format(
+                        final_values[2] - baseline["ET"]
+                    )
+                )
+                print(
+                    "  final_delta_TC_vs_baseline: {:+.6f}".format(
+                        final_values[0] - baseline["TC"]
+                    )
+                )
+                print(
+                    "  final_delta_WT_vs_baseline: {:+.6f}".format(
+                        final_values[1] - baseline["WT"]
+                    )
+                )
+                print(
+                    "  final_delta_ET_TC_vs_baseline: {:+.6f}".format(
+                        final_score - baseline["ET_TC_mean"]
+                    )
+                )
     if getattr(args, "b6", {}).get("enabled", False) and "no_t1c" in results:
         values = results["no_t1c"]
         score = (float(values[_REGION_CHANNELS["et"]]) + float(values[_REGION_CHANNELS["tc"]])) / 2.0
@@ -1194,13 +1731,20 @@ def _log_validation_summary(epoch, results, args):
     if _specialist_enabled(args) and "all" in results:
         values = results["all"]
         selection_metric = getattr(args, "selection_metric", "et_tc_mean")
-        score = _selection_score(values, selection_metric)
+        score = (
+            getattr(args, "_validation_reconstruction_mae", {}).get("all")
+            if selection_metric == "reconstruction_mae"
+            else _selection_score(values, selection_metric)
+        )
         print("3ch specialist:")
         print("  ET: {:.6f}".format(values[_REGION_CHANNELS["et"]]))
         print("  TC: {:.6f}".format(values[_REGION_CHANNELS["tc"]]))
         print("  WT: {:.6f}".format(values[_REGION_CHANNELS["wt"]]))
         print("  mean: {:.6f}".format(float(np.mean(values))))
         print("{} selection score: {:.6f}".format(_selection_metric_label(selection_metric), score))
+        reconstruction_mae = getattr(args, "_validation_reconstruction_mae", {}).get("all")
+        if reconstruction_mae is not None:
+            print("  reconstruction_MAE: {:.6f}".format(reconstruction_mae))
 
 
 def _log_b5_comparison(results, args):
@@ -1238,6 +1782,10 @@ def _save_validation_metrics(epoch, results, args, filename=None):
                 include_b6_score=getattr(args, "b6", {}).get("enabled", False),
                 include_selection_score=_specialist_enabled(args),
                 selection_metric=getattr(args, "selection_metric", "et_tc_mean"),
+                reconstruction_mae=getattr(args, "_validation_reconstruction_mae", {}).get("all"),
+                coarse_results=getattr(args, "_validation_coarse_results", {}),
+                recon_refine_config=getattr(args, "t1c_recon_refine", {}),
+                learning_rate=getattr(args, "_current_learning_rate", None),
             ),
             stream,
             indent=2,
@@ -1319,6 +1867,8 @@ def run_training(
             selection,
             -float("inf"),
             getattr(args, "selection_metric", "mean_dice"),
+            auxiliary_value=getattr(args, "_validation_reconstruction_mae", {}).get(selection),
+            selection_mode=getattr(args, "selection_mode", "max"),
         )
         return score
 
@@ -1328,11 +1878,14 @@ def run_training(
         if args.rank == 0:
             print("Writing Tensorboard logs to ", args.logdir)
     if initial_best_metric is None:
-        val_acc_max = (
-            -float("inf")
-            if getattr(args, "evaluate_modality_masks_after_training", False) or _specialist_enabled(args)
-            else 0.0
-        )
+        if getattr(args, "selection_mode", "max") == "min":
+            val_acc_max = float("inf")
+        else:
+            val_acc_max = (
+                -float("inf")
+                if getattr(args, "evaluate_modality_masks_after_training", False) or _specialist_enabled(args)
+                else 0.0
+            )
     else:
         val_acc_max = float(initial_best_metric)
     best_epoch = -1 if initial_best_epoch is None else int(initial_best_epoch)
@@ -1374,6 +1927,25 @@ def run_training(
             writer.add_scalar("training/segmentation_loss", metrics.get("segmentation_loss", train_loss), epoch)
             writer.add_scalar("training/total_loss", metrics.get("total_loss", train_loss), epoch)
             writer.add_scalar("training/learning_rate", optimizer.param_groups[0]["lr"], epoch)
+            if getattr(args, "t1c_recon_refine", {}).get("enabled", False):
+                recon_config = getattr(args, "t1c_recon_refine", {})
+                writer.add_scalar(
+                    "training/coarse_seg_loss", metrics.get("coarse_seg_loss", 0.0), epoch
+                )
+                if recon_config.get("enable_refinement", False):
+                    writer.add_scalar("training/refine_loss", metrics["refine_loss"], epoch)
+                    writer.add_scalar(
+                        "training/weighted_refine_loss", metrics["weighted_refine_loss"], epoch
+                    )
+                if recon_config.get("enable_t1c_reconstruction", False):
+                    writer.add_scalar(
+                        "training/reconstruction_loss", metrics["reconstruction_loss"], epoch
+                    )
+                    writer.add_scalar(
+                        "training/weighted_reconstruction_loss",
+                        metrics["weighted_reconstruction_loss"],
+                        epoch,
+                    )
             if getattr(args, "experiment_name", None) == "b1_t1c_focused_50_50":
                 writer.add_scalar(
                     "training/trainable_parameter_count",
@@ -1480,6 +2052,7 @@ def run_training(
             if args.distributed:
                 torch.distributed.barrier()
             epoch_time = time.time()
+            args._current_learning_rate = optimizer.param_groups[0]["lr"]
             validation_results = validate_modality_conditions(
                 model,
                 val_loader,
@@ -1535,11 +2108,60 @@ def run_training(
                         )
                     if _specialist_enabled(args):
                         selection_metric = getattr(args, "selection_metric", "et_tc_mean")
+                        selection_score = (
+                            getattr(args, "_validation_reconstruction_mae", {}).get(selection)
+                            if selection_metric == "reconstruction_mae"
+                            else _selection_score(val_acc, selection_metric)
+                        )
                         writer.add_scalar(
                             "validation/selection_score",
-                            _selection_score(val_acc, selection_metric),
+                            selection_score,
                             epoch,
                         )
+                        if selection_metric == "et_tc_mean":
+                            writer.add_scalar(
+                                "validation/ET_TC_selection_score", selection_score, epoch
+                            )
+                    reconstruction_mae = getattr(
+                        args, "_validation_reconstruction_mae", {}
+                    ).get(selection)
+                    if reconstruction_mae is not None:
+                        writer.add_scalar(
+                            "validation/reconstruction_MAE", reconstruction_mae, epoch
+                        )
+                    recon_config = getattr(args, "t1c_recon_refine", {})
+                    coarse_values = getattr(args, "_validation_coarse_results", {}).get(
+                        selection
+                    )
+                    if recon_config.get("enabled", False) and coarse_values is not None:
+                        coarse_score = _selection_score(coarse_values, "et_tc_mean")
+                        writer.add_scalar("validation/coarse_ET", coarse_values[2], epoch)
+                        writer.add_scalar("validation/coarse_TC", coarse_values[0], epoch)
+                        writer.add_scalar("validation/coarse_WT", coarse_values[1], epoch)
+                        writer.add_scalar(
+                            "validation/coarse_mean", float(np.mean(coarse_values)), epoch
+                        )
+                        writer.add_scalar(
+                            "validation/coarse_ET_TC_mean", coarse_score, epoch
+                        )
+                        if recon_config.get("enable_refinement", False):
+                            final_score = _selection_score(val_acc, "et_tc_mean")
+                            writer.add_scalar("validation/refined_ET", val_acc[2], epoch)
+                            writer.add_scalar("validation/refined_TC", val_acc[0], epoch)
+                            writer.add_scalar(
+                                "validation/refined_ET_TC_mean", final_score, epoch
+                            )
+                            writer.add_scalar(
+                                "validation/delta_ET_refine", val_acc[2] - coarse_values[2], epoch
+                            )
+                            writer.add_scalar(
+                                "validation/delta_TC_refine", val_acc[0] - coarse_values[0], epoch
+                            )
+                            writer.add_scalar(
+                                "validation/delta_ET_TC_refine",
+                                final_score - coarse_score,
+                                epoch,
+                            )
                 if args.config is not None:
                     _save_validation_metrics(epoch, validation_results, args)
                 _log_validation_summary(epoch, validation_results, args)
@@ -1548,6 +2170,10 @@ def run_training(
                     selection,
                     val_acc_max,
                     getattr(args, "selection_metric", "mean_dice"),
+                    auxiliary_value=getattr(
+                        args, "_validation_reconstruction_mae", {}
+                    ).get(selection),
+                    selection_mode=getattr(args, "selection_mode", "max"),
                 )
                 if is_new_best:
                     cross_enabled = getattr(args, "cross_scale_compensation", {}).get("enabled", False)
@@ -1570,6 +2196,45 @@ def run_training(
                             "score": float(val_avg_acc),
                             "all_mean": float(np.mean(validation_results["all"])),
                         }
+                    recon_config = getattr(args, "t1c_recon_refine", {})
+                    if recon_config.get("enabled", False):
+                        final_values = validation_results[selection]
+                        coarse_values = getattr(args, "_validation_coarse_results", {}).get(
+                            selection
+                        )
+                        best_b6_metrics = {
+                            "selection_metric": getattr(args, "selection_metric", "et_tc_mean"),
+                            "selection_score": float(val_avg_acc),
+                            "freeze_pretrained_specialist": bool(
+                                recon_config.get("freeze_pretrained_specialist", False)
+                            ),
+                            "coarse_ET": float(coarse_values[_REGION_CHANNELS["et"]]),
+                            "coarse_TC": float(coarse_values[_REGION_CHANNELS["tc"]]),
+                            "coarse_ET_TC_mean": _selection_score(
+                                coarse_values, "et_tc_mean"
+                            ),
+                            "final_ET": float(final_values[_REGION_CHANNELS["et"]]),
+                            "final_TC": float(final_values[_REGION_CHANNELS["tc"]]),
+                            "final_ET_TC_mean": _selection_score(
+                                final_values, "et_tc_mean"
+                            ),
+                            "reconstruction_MAE": getattr(
+                                args, "_validation_reconstruction_mae", {}
+                            ).get(selection),
+                        }
+                        if recon_config.get("enable_refinement", False):
+                            best_b6_metrics.update(
+                                refined_ET=best_b6_metrics["final_ET"],
+                                refined_TC=best_b6_metrics["final_TC"],
+                                delta_ET_refine=(
+                                    best_b6_metrics["final_ET"]
+                                    - best_b6_metrics["coarse_ET"]
+                                ),
+                                delta_TC_refine=(
+                                    best_b6_metrics["final_TC"]
+                                    - best_b6_metrics["coarse_TC"]
+                                ),
+                            )
                     b_new_best = True
                     if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
                         save_checkpoint(

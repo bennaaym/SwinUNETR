@@ -33,7 +33,12 @@ from models import (
     SWINUNETR_B3,
     build_model,
 )
-from utils.checkpoint import load_checkpoint_file, load_model_weights, load_training_checkpoint
+from utils.checkpoint import (
+    load_checkpoint_file,
+    load_model_weights,
+    load_reconstruction_branch_weights,
+    load_training_checkpoint,
+)
 from utils.data_utils import get_loader
 from utils.config import (
     config_to_argparse_defaults,
@@ -193,6 +198,12 @@ parser.add_argument(
     action="store_true",
     help="Run a single validation pass and exit (no training). Use with --resume_ckpt or --checkpoint.",
 )
+parser.add_argument(
+    "--init-specialist-checkpoint",
+    default=None,
+    type=str,
+    help="warm-start the T1c reconstruction/refinement specialist backbone",
+)
 
 
 def main():
@@ -201,6 +212,10 @@ def main():
         config = load_experiment_config(config_args.config)
         parser.set_defaults(**config_to_argparse_defaults(config))
     args = parser.parse_args()
+    if args.init_specialist_checkpoint is not None:
+        recon_refine = dict(getattr(args, "t1c_recon_refine", {"enabled": True}))
+        recon_refine["init_specialist_checkpoint"] = args.init_specialist_checkpoint
+        args.t1c_recon_refine = recon_refine
     args.amp = not args.noamp
     args.logdir = "./runs/" + args.logdir
     finetune = getattr(args, "finetune", {"enabled": False})
@@ -356,10 +371,16 @@ def main_worker(gpu, args):
     pytorch_total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print("Total parameters count", pytorch_total_params)
     if specialist_enabled and not args.eval_only:
+        recon_refine = getattr(args, "t1c_recon_refine", {"enabled": False})
         initialization = (
             "resume full training state"
             if args.resume is not None
-            else ("epoch-279 specialist checkpoint" if finetune.get("enabled", False) else "from scratch")
+            else (
+                "specialist warm-start checkpoint"
+                if recon_refine.get("enabled", False)
+                and recon_refine.get("init_specialist_checkpoint")
+                else ("epoch-279 specialist checkpoint" if finetune.get("enabled", False) else "from scratch")
+            )
         )
         print("Model initialization:", initialization)
         print("Modality dropout: disabled")
@@ -432,6 +453,108 @@ def main_worker(gpu, args):
         print("Explicit resume: skipping fine-tuning initialization checkpoint")
     elif finetune.get("enabled", False) and args.checkpoint is not None:
         print("Eval-only checkpoint load: skipping fine-tuning initialization checkpoint")
+
+    recon_refine_config = getattr(args, "t1c_recon_refine", {"enabled": False})
+    if recon_refine_config.get("enabled", False) and not args.eval_only:
+        warm_start_checkpoint = None
+        if (
+            recon_refine_config.get("init_specialist_checkpoint")
+            and args.resume is None
+            and args.checkpoint is None
+        ):
+            warm_start_checkpoint = load_model_weights(
+                recon_refine_config["init_specialist_checkpoint"],
+                model,
+                fold=args.fold,
+                role="T1c reconstruction/refinement specialist warm start",
+            )
+        reconstruction_init_checkpoint = recon_refine_config.get(
+            "reconstruction_init_checkpoint"
+        )
+        if (
+            reconstruction_init_checkpoint
+            and args.resume is None
+            and args.checkpoint is None
+        ):
+            load_reconstruction_branch_weights(
+                reconstruction_init_checkpoint, model, fold=args.fold
+            )
+        freeze_specialist = recon_refine_config.get("freeze_pretrained_specialist", False)
+        if freeze_specialist:
+            reconstruction_enabled = recon_refine_config.get(
+                "enable_t1c_reconstruction", False
+            )
+            refinement_enabled = recon_refine_config.get("enable_refinement", False)
+            for name, parameter in model.named_parameters():
+                is_reconstruction = name.startswith(("t1c_decoder", "t1c_out_"))
+                is_refinement = name.startswith("refinement_")
+                parameter.requires_grad_(
+                    (reconstruction_enabled and is_reconstruction)
+                    or (refinement_enabled and is_refinement)
+                )
+        total_parameters = sum(parameter.numel() for parameter in model.parameters())
+        trainable_parameters = sum(
+            parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+        )
+        reconstruction_parameters = sum(
+            parameter.numel()
+            for name, parameter in model.named_parameters()
+            if name.startswith(("t1c_decoder", "t1c_out_"))
+        )
+        refinement_parameters = sum(
+            parameter.numel()
+            for name, parameter in model.named_parameters()
+            if name.startswith("refinement_")
+        )
+        baseline_parameters = total_parameters - reconstruction_parameters - refinement_parameters
+        added_parameters = reconstruction_parameters + refinement_parameters
+        frozen_parameters = total_parameters - trainable_parameters
+        print(
+            "Baseline checkpoint path:",
+            recon_refine_config.get("init_specialist_checkpoint", "training from scratch"),
+        )
+        if warm_start_checkpoint is not None:
+            print("Checkpoint epoch:", warm_start_checkpoint.get("epoch", "unknown"))
+            print(
+                "Checkpoint best metric:",
+                warm_start_checkpoint.get(
+                    "best_acc", warm_start_checkpoint.get("best_metric", "unknown")
+                ),
+            )
+            print("Parameters loaded:", baseline_parameters)
+            print("Parameters newly initialized:", added_parameters)
+            initialized_groups = []
+            if reconstruction_parameters:
+                initialized_groups.append("T1c reconstruction decoder")
+            if refinement_parameters:
+                initialized_groups.append("ET/TC refinement branch")
+            print("Newly initialized module groups:", ", ".join(initialized_groups))
+        print("Total parameters:", total_parameters)
+        print("Frozen parameters:", frozen_parameters)
+        print("Trainable parameters:", trainable_parameters)
+        print("Frozen percentage: {:.4f}%".format(100.0 * frozen_parameters / total_parameters))
+        print("Trainable percentage: {:.4f}%".format(100.0 * trainable_parameters / total_parameters))
+        print("Baseline specialist parameters:", baseline_parameters)
+        print("Added parameters:", added_parameters)
+        print("Reconstruction decoder parameters:", reconstruction_parameters)
+        print("Refinement branch parameters:", refinement_parameters)
+        print("Projection/fusion parameters:", 0)
+        if recon_refine_config.get("use_reconstruction_features_for_refinement", False):
+            print("Refinement fusion: direct concat 48(seg) + 48(recon) + 3(probabilities)")
+        print(
+            "Freeze pretrained specialist:",
+            "enabled" if freeze_specialist else "disabled",
+        )
+        if freeze_specialist:
+            print("Frozen module groups:")
+            print("- Swin encoder")
+            print("- segmentation decoder")
+            print("- segmentation head")
+            print("Trainable module groups:")
+            if reconstruction_parameters:
+                print("- T1c reconstruction decoder")
+            if refinement_parameters:
+                print("- ET/TC refinement branch")
 
     if args.checkpoint is not None:
         checkpoint = load_checkpoint_file(args.checkpoint)
@@ -659,11 +782,16 @@ def main_worker(gpu, args):
                 or getattr(args, "multi_scale_compensation", {}).get("enabled", False)
                 or getattr(args, "cross_scale_compensation", {}).get("enabled", False)
                 or getattr(args, "b6", {}).get("enabled", False)
+                or getattr(args, "t1c_recon_refine", {}).get("enabled", False)
             ),
         )
     optimized_parameters = (
         [parameter for parameter in model.parameters() if parameter.requires_grad]
-        if (cross_config.get("enabled", False) or b6_config.get("enabled", False))
+        if (
+            cross_config.get("enabled", False)
+            or b6_config.get("enabled", False)
+            or recon_refine_config.get("freeze_pretrained_specialist", False)
+        )
         else model.parameters()
     )
     if args.optim_name == "adam":
@@ -697,6 +825,13 @@ def main_worker(gpu, args):
         }
         if optimized_ids != expected_ids:
             raise RuntimeError("Optimizer must contain only B6a correction-head parameters")
+    if recon_refine_config.get("freeze_pretrained_specialist", False):
+        optimized_ids = {id(parameter) for group in optimizer.param_groups for parameter in group["params"]}
+        expected_ids = {
+            id(parameter) for parameter in model.parameters() if parameter.requires_grad
+        }
+        if optimized_ids != expected_ids:
+            raise RuntimeError("Frozen-specialist optimizer must contain only trainable branch parameters")
 
     if args.lrschedule == "warmup_cosine":
         scheduler = LinearWarmupCosineAnnealingLR(

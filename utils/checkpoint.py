@@ -102,7 +102,10 @@ def load_model_weights(path, model, fold=None, role="model"):
                     incompatible.missing_keys, incompatible.unexpected_keys
                 )
             )
-        if actual_missing and prefixes == ("presence_head.",):
+        if actual_missing and (
+            prefixes == ("presence_head.",)
+            or getattr(model, "report_initialized_checkpoint_parameters", False)
+        ):
             print("Verified newly initialized checkpoint parameters:")
             for name in sorted(actual_missing):
                 print(" ", name)
@@ -124,6 +127,52 @@ def load_model_weights(path, model, fold=None, role="model"):
     print("  path:", path)
     print("  checkpoint epoch:", checkpoint.get("epoch", "unknown"))
     print("  checkpoint best metric:", checkpoint.get("best_acc", checkpoint.get("best_metric", "unknown")))
+    return checkpoint
+
+
+def load_reconstruction_branch_weights(path, model, fold=None):
+    """Load only the T1c reconstruction decoder from a compatible checkpoint."""
+    checkpoint = load_checkpoint_file(path)
+    state_dict = checkpoint.get("state_dict", checkpoint.get("model_state_dict"))
+    if state_dict is None:
+        raise ValueError(f"Reconstruction checkpoint '{path}' contains no model state dictionary")
+    normalized = OrderedDict()
+    for key, value in state_dict.items():
+        key = key.removeprefix("module.").removeprefix("backbone.")
+        if key.startswith(("t1c_decoder", "t1c_out_")):
+            normalized[key] = value
+    expected = {
+        key: value
+        for key, value in model.state_dict().items()
+        if key.startswith(("t1c_decoder", "t1c_out_"))
+    }
+    missing = sorted(set(expected) - set(normalized))
+    unexpected = sorted(set(normalized) - set(expected))
+    mismatched = sorted(
+        key
+        for key in set(expected) & set(normalized)
+        if expected[key].shape != normalized[key].shape
+    )
+    if missing or unexpected or mismatched:
+        raise RuntimeError(
+            "Reconstruction checkpoint mismatch: missing={} unexpected={} shape_mismatch={}".format(
+                missing, unexpected, mismatched
+            )
+        )
+    merged = model.state_dict()
+    merged.update(normalized)
+    model.load_state_dict(merged, strict=True)
+    saved_fold = checkpoint.get("fold", checkpoint.get("training_args", {}).get("fold"))
+    if fold is not None and saved_fold is not None and int(saved_fold) != int(fold):
+        raise ValueError(
+            f"Reconstruction checkpoint fold mismatch: checkpoint={saved_fold}, requested={fold}"
+        )
+    parameter_count = sum(value.numel() for value in normalized.values())
+    print("Loaded T1c reconstruction branch weights only:")
+    print("  path:", path)
+    print("  checkpoint epoch:", checkpoint.get("epoch", "unknown"))
+    print("  checkpoint best metric:", checkpoint.get("best_acc", checkpoint.get("best_metric", "unknown")))
+    print("  loaded reconstruction parameters:", parameter_count)
     return checkpoint
 
 
