@@ -3,10 +3,12 @@
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from monai.networks.blocks import PatchEmbed, UnetrUpBlock
 from monai.networks.blocks.dynunet_block import UnetOutBlock, UnetResBlock
 from monai.networks.nets import SwinUNETR
+from monai.networks.nets.swin_unetr import BasicLayer
 
 
 SWINUNETR = "swinunetr"
@@ -215,6 +217,450 @@ class T1cReconRefineSwinUNETR(SwinUNETR):
             "refined_tc_et_logits": refined_logits,
             "t1c_reconstructions": reconstructions,
             "t1c_reconstruction_feature": recon_full,
+        }
+
+
+class LatentAttentionBlock(nn.Module):
+    """Shape-preserving spatial/channel attention used inside latent completion."""
+
+    def __init__(self, channels):
+        super().__init__()
+        reduced = max(channels // 4, 8)
+        self.spatial = nn.Sequential(
+            nn.Conv3d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False),
+            nn.InstanceNorm3d(channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(channels, channels, kernel_size=1, bias=False),
+        )
+        self.channel = nn.Sequential(
+            nn.AdaptiveAvgPool3d(1),
+            nn.Conv3d(channels, reduced, kernel_size=1),
+            nn.GELU(),
+            nn.Conv3d(reduced, channels, kernel_size=1),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, feature):
+        attended = self.spatial(feature)
+        return feature + attended * self.channel(attended)
+
+
+class LatentT1cMapper(nn.Module):
+    """Deep residual/attention mapper predicting one teacher-aligned latent feature."""
+
+    def __init__(self, channels, hidden_channels):
+        super().__init__()
+        self.input_projection = nn.Conv3d(channels, hidden_channels, kernel_size=1, bias=False)
+        self.residual1 = UnetResBlock(3, hidden_channels, hidden_channels, 3, 1, "instance")
+        self.attention1 = LatentAttentionBlock(hidden_channels)
+        self.attention2 = LatentAttentionBlock(hidden_channels)
+        self.residual2 = UnetResBlock(3, hidden_channels, hidden_channels, 3, 1, "instance")
+        self.output_projection = nn.Conv3d(hidden_channels, channels, kernel_size=1)
+
+    def forward(self, feature):
+        hidden = self.input_projection(feature)
+        hidden = self.residual1(hidden)
+        hidden = self.attention1(hidden)
+        hidden = self.attention2(hidden)
+        hidden = self.residual2(hidden)
+        return self.output_projection(hidden)
+
+
+class LatentConvRefinement(nn.Module):
+    """Residual 3D convolutional refinement, with an optional 96^3 bottleneck."""
+
+    def __init__(self, channels, memory_efficient=False):
+        super().__init__()
+        self.memory_efficient = bool(memory_efficient)
+        if memory_efficient:
+            hidden_channels = max(channels // 2, 24)
+            self.block = nn.Sequential(
+                nn.Conv3d(channels, hidden_channels, kernel_size=1, bias=False),
+                nn.InstanceNorm3d(hidden_channels, affine=True),
+                nn.GELU(),
+                nn.Conv3d(
+                    hidden_channels,
+                    hidden_channels,
+                    kernel_size=3,
+                    padding=1,
+                    groups=hidden_channels,
+                    bias=False,
+                ),
+                nn.InstanceNorm3d(hidden_channels, affine=True),
+                nn.GELU(),
+                nn.Conv3d(hidden_channels, channels, kernel_size=1, bias=False),
+            )
+        else:
+            self.block = UnetResBlock(3, channels, channels, 3, 1, "instance")
+
+    def forward(self, feature):
+        refined = self.block(feature)
+        return feature + refined if self.memory_efficient else refined
+
+
+class WindowedSwinLatentT1cMapper(nn.Module):
+    """Teacher-aligned latent mapper using genuine shifted-window 3D self-attention."""
+
+    def __init__(
+        self,
+        in_channels,
+        hidden_channels,
+        depth,
+        num_heads,
+        window_size,
+        mlp_ratio,
+        use_checkpoint=True,
+        memory_efficient_refinement=False,
+    ):
+        super().__init__()
+        if hidden_channels % num_heads:
+            raise ValueError("Latent mapper hidden_channels must be divisible by num_heads")
+        self.in_channels = int(in_channels)
+        self.hidden_channels = int(hidden_channels)
+        self.out_channels = int(in_channels)
+        self.depth = int(depth)
+        self.num_heads = int(num_heads)
+        self.window_size = tuple(int(value) for value in window_size)
+        self.mlp_ratio = float(mlp_ratio)
+        self.use_checkpoint = bool(use_checkpoint)
+        self.input_projection = nn.Conv3d(
+            self.in_channels, self.hidden_channels, kernel_size=1, bias=False
+        )
+        self.transformer = BasicLayer(
+            dim=self.hidden_channels,
+            depth=self.depth,
+            num_heads=self.num_heads,
+            window_size=self.window_size,
+            drop_path=[0.0] * self.depth,
+            mlp_ratio=self.mlp_ratio,
+            qkv_bias=True,
+            drop=0.0,
+            attn_drop=0.0,
+            downsample=None,
+            # MONAI 1.1 checkpoints individual blocks in reentrant mode, which
+            # is incompatible with the first-batch torch.autograd.grad path
+            # verification.  The complete layer is checkpointed below with
+            # the modern non-reentrant implementation instead.
+            use_checkpoint=False,
+        )
+        self.conv_refinement = LatentConvRefinement(
+            self.hidden_channels, memory_efficient=memory_efficient_refinement
+        )
+        self.output_projection = nn.Conv3d(
+            self.hidden_channels, self.out_channels, kernel_size=1
+        )
+
+    def forward(self, feature):
+        hidden = self.input_projection(feature)
+        if self.use_checkpoint and self.training:
+            hidden = checkpoint(self.transformer, hidden, use_reentrant=False)
+        else:
+            hidden = self.transformer(hidden)
+        hidden = self.conv_refinement(hidden)
+        return self.output_projection(hidden)
+
+
+class HierarchicalWindowedT1cMapper(nn.Module):
+    """Windowed mapper with learned coarse-to-fine pseudo-T1c conditioning."""
+
+    def __init__(self, in_channels, context_channels=None, **mapper_kwargs):
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.context_channels = int(context_channels or 0)
+        if self.context_channels:
+            self.context_projection = nn.Sequential(
+                nn.Conv3d(self.context_channels, self.in_channels, kernel_size=1, bias=False),
+                nn.InstanceNorm3d(self.in_channels, affine=True),
+                nn.GELU(),
+            )
+            self.fusion_projection = nn.Sequential(
+                nn.Conv3d(self.in_channels * 2, self.in_channels, kernel_size=1, bias=False),
+                nn.InstanceNorm3d(self.in_channels, affine=True),
+                nn.GELU(),
+            )
+        else:
+            self.context_projection = None
+            self.fusion_projection = None
+        self.mapper = WindowedSwinLatentT1cMapper(
+            in_channels=self.in_channels, **mapper_kwargs
+        )
+        for attribute in (
+            "hidden_channels", "out_channels", "depth", "num_heads", "window_size",
+            "mlp_ratio", "use_checkpoint",
+        ):
+            setattr(self, attribute, getattr(self.mapper, attribute))
+
+    @property
+    def input_projection(self):
+        return self.mapper.input_projection
+
+    @property
+    def output_projection(self):
+        return self.mapper.output_projection
+
+    @property
+    def transformer(self):
+        return self.mapper.transformer
+
+    def forward(self, observed, coarse_context=None):
+        aligned_context = None
+        mapper_input = observed
+        if self.context_projection is not None:
+            if coarse_context is None:
+                raise RuntimeError("Hierarchical mapper requires its upsampled coarse context")
+            aligned_context = self.context_projection(coarse_context)
+            mapper_input = self.fusion_projection(
+                torch.cat((observed, aligned_context), dim=1)
+            )
+        pseudo = self.mapper(mapper_input)
+        return pseudo, aligned_context, mapper_input
+
+
+class UncertaintyRegionFusion(nn.Module):
+    """Reliability- and tumor-core-aware residual pseudo-T1c injection."""
+
+    def __init__(
+        self,
+        channels,
+        alpha_init=0.1,
+        logvar_min=-6.0,
+        logvar_max=3.0,
+        mode="region_multiplicative",
+        beta_region=1.0,
+    ):
+        super().__init__()
+        region_channels = max(channels // 4, 16)
+        self.logvar_min = float(logvar_min)
+        self.logvar_max = float(logvar_max)
+        self.mode = str(mode)
+        self.beta_region = float(beta_region)
+        if self.mode not in {"region_multiplicative", "region_enhanced"}:
+            raise ValueError(f"Unsupported uncertainty-region fusion mode '{self.mode}'")
+        # One spatial uncertainty value is shared across latent channels. This
+        # preserves heteroscedastic weighting while avoiding several additional
+        # C-channel 96^3 tensors at the highest-resolution scale.
+        self.uncertainty_head = nn.Conv3d(channels, 1, kernel_size=1)
+        self.region_head = nn.Sequential(
+            nn.Conv3d(channels, region_channels, kernel_size=3, padding=1, bias=False),
+            nn.InstanceNorm3d(region_channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(region_channels, 1, kernel_size=1),
+        )
+        self.pseudo_projection = nn.Conv3d(channels, channels, kernel_size=1, bias=False)
+        self.alpha = nn.Parameter(torch.tensor(float(alpha_init)))
+
+    def forward(self, observed, pseudo):
+        log_variance = self.uncertainty_head(pseudo).clamp(
+            min=self.logvar_min, max=self.logvar_max
+        )
+        variance = torch.exp(log_variance)
+        reliability = torch.exp(-variance).clamp(0.0, 1.0)
+        region_logits = self.region_head(observed)
+        region_attention = torch.sigmoid(region_logits)
+        projected_pseudo = self.pseudo_projection(pseudo)
+        if self.mode == "region_enhanced":
+            # A=0 preserves the base correction; A=1 enhances it by
+            # 1 + beta_region in tumor-core-relevant locations.
+            effective_gate = reliability * (1.0 + self.beta_region * region_attention)
+        else:
+            effective_gate = region_attention * reliability
+        unscaled_correction = effective_gate * projected_pseudo
+        correction = self.alpha * unscaled_correction
+        return observed + correction, {
+            "log_variance": log_variance,
+            "variance": variance,
+            "reliability": reliability,
+            "region_attention": region_attention,
+            "region_logits": region_logits,
+            "effective_gate": effective_gate,
+            "raw_correction": unscaled_correction,
+            "correction": correction,
+            "alpha": self.alpha,
+        }
+
+
+class ReliabilityGatedFusion(nn.Module):
+    """Channel- and spatial-aware residual fusion of pseudo-T1c features."""
+
+    def __init__(self, channels):
+        super().__init__()
+        gate_channels = max(channels // 4, 16)
+        reduced = max(gate_channels // 2, 8)
+        self.pseudo_projection = nn.Conv3d(channels, channels, kernel_size=1, bias=False)
+        self.gate_features = nn.Sequential(
+            nn.Conv3d(channels * 2, gate_channels, kernel_size=1, bias=False),
+            nn.InstanceNorm3d(gate_channels, affine=True),
+            nn.GELU(),
+            nn.Conv3d(
+                gate_channels,
+                gate_channels,
+                kernel_size=3,
+                padding=1,
+                groups=gate_channels,
+                bias=False,
+            ),
+            nn.InstanceNorm3d(gate_channels, affine=True),
+            nn.GELU(),
+        )
+        self.channel_gate = nn.Sequential(
+            nn.AdaptiveAvgPool3d(1),
+            nn.Conv3d(gate_channels, reduced, kernel_size=1),
+            nn.GELU(),
+            nn.Conv3d(reduced, channels, kernel_size=1),
+            nn.Sigmoid(),
+        )
+        self.spatial_gate = nn.Sequential(
+            nn.Conv3d(gate_channels, 1, kernel_size=1), nn.Sigmoid()
+        )
+
+    def forward(self, observed, pseudo):
+        gate_features = self.gate_features(torch.cat((observed, pseudo), dim=1))
+        gate = self.channel_gate(gate_features) * self.spatial_gate(gate_features)
+        correction = gate * self.pseudo_projection(pseudo)
+        return observed + correction, gate, correction
+
+
+class LatentT1cFusionSwinUNETR(SwinUNETR):
+    """Frozen specialist backbone with learned T1c completion on 24/48/96 skips."""
+
+    allows_missing_compensation_weights = True
+    report_initialized_checkpoint_parameters = True
+    compensation_state_prefixes = ("latent_mappers.", "latent_fusions.")
+    latent_scale_channels = {"24": 96, "48": 48, "96": 48}
+
+    def __init__(self, *args, latent_config=None, **kwargs):
+        feature_size = kwargs.get("feature_size", 24)
+        super().__init__(*args, **kwargs)
+        latent_config = latent_config or {}
+        self.latent_mapper_architecture = latent_config.get(
+            "architecture", "residual_attention"
+        )
+        channels = {"24": feature_size * 2, "48": feature_size, "96": feature_size}
+        self.latent_scale_channels = channels
+        if self.latent_mapper_architecture == "residual_attention":
+            self.latent_mappers = nn.ModuleDict(
+                {
+                    scale: LatentT1cMapper(width, max(width // 2, 24))
+                    for scale, width in channels.items()
+                }
+            )
+        elif self.latent_mapper_architecture == "swin_windowed":
+            mapper_configs = latent_config["mapper_configs"]
+            self.latent_mappers = nn.ModuleDict(
+                {
+                    scale: WindowedSwinLatentT1cMapper(
+                        in_channels=width,
+                        hidden_channels=mapper_configs[scale]["hidden_channels"],
+                        depth=mapper_configs[scale]["depth"],
+                        num_heads=mapper_configs[scale]["num_heads"],
+                        window_size=mapper_configs[scale]["window_size"],
+                        mlp_ratio=mapper_configs[scale]["mlp_ratio"],
+                        use_checkpoint=mapper_configs[scale].get("use_checkpoint", True),
+                        memory_efficient_refinement=(scale == "96"),
+                    )
+                    for scale, width in channels.items()
+                }
+            )
+        elif self.latent_mapper_architecture == "hierarchical_uncertainty_region":
+            mapper_configs = latent_config["mapper_configs"]
+            context_channels = {"24": None, "48": channels["24"], "96": channels["48"]}
+            self.latent_mappers = nn.ModuleDict(
+                {
+                    scale: HierarchicalWindowedT1cMapper(
+                        in_channels=width,
+                        context_channels=context_channels[scale],
+                        hidden_channels=mapper_configs[scale]["hidden_channels"],
+                        depth=mapper_configs[scale]["depth"],
+                        num_heads=mapper_configs[scale]["num_heads"],
+                        window_size=mapper_configs[scale]["window_size"],
+                        mlp_ratio=mapper_configs[scale]["mlp_ratio"],
+                        use_checkpoint=mapper_configs[scale].get("use_checkpoint", True),
+                        memory_efficient_refinement=(scale == "96"),
+                    )
+                    for scale, width in channels.items()
+                }
+            )
+        else:
+            raise ValueError(
+                f"Unsupported latent mapper architecture '{self.latent_mapper_architecture}'"
+            )
+        if self.latent_mapper_architecture == "hierarchical_uncertainty_region":
+            uncertainty = latent_config["uncertainty"]
+            fusion_config = latent_config.get("fusion", {})
+            self.latent_fusions = nn.ModuleDict(
+                {
+                    scale: UncertaintyRegionFusion(
+                        width,
+                        alpha_init=latent_config.get("alpha_init", 0.1),
+                        logvar_min=uncertainty["logvar_min"],
+                        logvar_max=uncertainty["logvar_max"],
+                        mode=fusion_config.get("mode", "region_multiplicative"),
+                        beta_region=latent_config.get("beta_region", 1.0),
+                    )
+                    for scale, width in channels.items()
+                }
+            )
+        else:
+            self.latent_fusions = nn.ModuleDict(
+                {scale: ReliabilityGatedFusion(width) for scale, width in channels.items()}
+            )
+
+    def forward(self, x_in, return_latent=False):
+        hidden_states_out = self.swinViT(x_in, self.normalize)
+        enc0 = self.encoder1(x_in)
+        enc1 = self.encoder2(hidden_states_out[0])
+        enc2 = self.encoder3(hidden_states_out[1])
+        enc3 = self.encoder4(hidden_states_out[2])
+        dec4 = self.encoder10(hidden_states_out[4])
+        observed = {"24": enc2, "48": enc1, "96": enc0}
+        pseudo, fused, gates, corrections = {}, {}, {}, {}
+        hierarchy = {}
+        fusion_states = {}
+        if self.latent_mapper_architecture == "hierarchical_uncertainty_region":
+            pseudo["24"], hierarchy["24"], _input24 = self.latent_mappers["24"](
+                observed["24"]
+            )
+            up24 = F.interpolate(
+                pseudo["24"], size=observed["48"].shape[2:], mode="trilinear", align_corners=False
+            )
+            pseudo["48"], hierarchy["48"], _input48 = self.latent_mappers["48"](
+                observed["48"], up24
+            )
+            up48 = F.interpolate(
+                pseudo["48"], size=observed["96"].shape[2:], mode="trilinear", align_corners=False
+            )
+            pseudo["96"], hierarchy["96"], _input96 = self.latent_mappers["96"](
+                observed["96"], up48
+            )
+            hierarchy.update(up_P24=up24, up_P48=up48)
+            for scale in ("24", "48", "96"):
+                fused[scale], fusion_states[scale] = self.latent_fusions[scale](
+                    observed[scale], pseudo[scale]
+                )
+                gates[scale] = fusion_states[scale]["effective_gate"]
+                corrections[scale] = fusion_states[scale]["correction"]
+        else:
+            for scale in ("24", "48", "96"):
+                pseudo[scale] = self.latent_mappers[scale](observed[scale])
+                fused[scale], gates[scale], corrections[scale] = self.latent_fusions[scale](
+                    observed[scale], pseudo[scale]
+                )
+        dec3 = self.decoder5(dec4, hidden_states_out[3])
+        dec2 = self.decoder4(dec3, enc3)
+        dec1 = self.decoder3(dec2, fused["24"])
+        dec0 = self.decoder2(dec1, fused["48"])
+        out = self.decoder1(dec0, fused["96"])
+        logits = self.out(out)
+        if not return_latent:
+            return logits
+        return logits, {
+            "observed": observed,
+            "pseudo": pseudo,
+            "fused": fused,
+            "gates": gates,
+            "corrections": corrections,
+            "hierarchy": hierarchy,
+            "fusion_states": fusion_states,
         }
 
 
@@ -853,6 +1299,8 @@ def build_model(
     presence_enabled = presence_config.get("enabled", False)
     recon_refine_config = getattr(args, "t1c_recon_refine", {"enabled": False})
     recon_refine_enabled = recon_refine_config.get("enabled", False)
+    latent_config = getattr(args, "latent_t1c_completion", {"enabled": False})
+    latent_enabled = latent_config.get("enabled", False)
     if sum(bool(value) for value in (compensation_enabled, multi_enabled, cross_enabled, b6_enabled)) > 1:
         raise ValueError("B4c, B5, frozen cross-scale compensation, and B6a are mutually exclusive")
     if compensation_enabled:
@@ -883,6 +1331,14 @@ def build_model(
         if presence_enabled or any((compensation_enabled, multi_enabled, cross_enabled, b6_enabled)):
             raise ValueError("T1c reconstruction/refinement cannot be combined with other model variants")
         model_class = T1cReconRefineSwinUNETR
+    if latent_enabled:
+        if architecture != SWINUNETR:
+            raise ValueError("Latent T1c completion requires architecture='swinunetr'")
+        if recon_refine_enabled or presence_enabled or any(
+            (compensation_enabled, multi_enabled, cross_enabled, b6_enabled)
+        ):
+            raise ValueError("Latent T1c completion must be the only model extension")
+        model_class = LatentT1cFusionSwinUNETR
     model_kwargs = dict(
         img_size=(args.roi_x, args.roi_y, args.roi_z),
         in_channels=args.in_channels,
@@ -890,6 +1346,8 @@ def build_model(
         feature_size=args.feature_size,
         use_checkpoint=args.use_checkpoint if use_checkpoint is None else use_checkpoint,
     )
+    if latent_enabled:
+        model_kwargs["latent_config"] = latent_config
     if architecture == SWINUNETR_B3:
         model_kwargs["b3"] = getattr(args, "b3", None)
     if compensation_enabled:

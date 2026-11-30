@@ -172,6 +172,8 @@ def _diagnostic_parameter_groups(model):
         "segmentation_head": [],
         "reconstruction_decoder": [],
         "refinement": [],
+        "latent_completion": [],
+        "gated_fusion": [],
     }
     for name, parameter in model.named_parameters():
         normalized = name.removeprefix("module.")
@@ -185,7 +187,128 @@ def _diagnostic_parameter_groups(model):
             groups["reconstruction_decoder"].append((normalized, parameter))
         elif normalized.startswith("refinement_"):
             groups["refinement"].append((normalized, parameter))
+        elif normalized.startswith("latent_mappers."):
+            groups["latent_completion"].append((normalized, parameter))
+        elif normalized.startswith("latent_fusions."):
+            groups["gated_fusion"].append((normalized, parameter))
     return groups
+
+
+def _normalized_latent_loss(prediction, target, beta):
+    """Teacher-aligned cosine plus normalized-L1 loss at one spatial scale."""
+    if prediction.shape != target.shape:
+        raise RuntimeError(
+            "Latent student/teacher shape mismatch: {} versus {}".format(
+                tuple(prediction.shape), tuple(target.shape)
+            )
+        )
+    prediction_normalized = F.normalize(prediction, p=2, dim=1, eps=1e-6)
+    target_normalized = F.normalize(target.detach(), p=2, dim=1, eps=1e-6)
+    cosine_similarity = (prediction_normalized * target_normalized).sum(dim=1).mean()
+    normalized_l1 = F.l1_loss(prediction_normalized, target_normalized)
+    return 1.0 - cosine_similarity, normalized_l1, cosine_similarity
+
+
+def _latent_magnitude_loss(prediction, target, eps=1e-6):
+    """Mean per-sample absolute log ratio of full feature-tensor L2 norms."""
+    if prediction.shape != target.shape:
+        raise RuntimeError(
+            "Latent magnitude shape mismatch: {} versus {}".format(
+                tuple(prediction.shape), tuple(target.shape)
+            )
+        )
+    prediction_flat = prediction.float().flatten(1)
+    target_flat = target.detach().float().flatten(1)
+    prediction_norm = torch.sqrt(prediction_flat.square().sum(dim=1) + eps * eps)
+    target_norm = torch.sqrt(target_flat.square().sum(dim=1) + eps * eps)
+    log_ratio = torch.log(prediction_norm) - torch.log(target_norm)
+    return log_ratio.abs().mean(), (prediction_norm / target_norm).mean().detach()
+
+
+def _reliability_calibration_statistics(prediction, target, reliability, eps=1e-6):
+    """Pearson corr(R, -E) and quartile errors, averaged over batch samples.
+
+    E is the voxel-wise mean-channel absolute discrepancy between channel-L2
+    normalized prediction and target. High/low groups are the top/bottom 25%
+    of the spatial reliability map for each sample.
+    """
+    prediction_normalized = F.normalize(prediction.detach().float(), p=2, dim=1, eps=eps)
+    target_normalized = F.normalize(target.detach().float(), p=2, dim=1, eps=eps)
+    error = (prediction_normalized - target_normalized).abs().mean(dim=1)
+    reliability_values = reliability.detach().float().squeeze(1)
+    correlations, high_errors, low_errors = [], [], []
+    for sample_error, sample_reliability in zip(error, reliability_values):
+        flat_error = sample_error.flatten()
+        flat_reliability = sample_reliability.flatten()
+        centered_reliability = flat_reliability - flat_reliability.mean()
+        negative_error = -flat_error
+        centered_negative_error = negative_error - negative_error.mean()
+        denominator = (
+            centered_reliability.square().sum().sqrt()
+            * centered_negative_error.square().sum().sqrt()
+        )
+        correlation = (
+            (centered_reliability * centered_negative_error).sum()
+            / denominator.clamp_min(eps)
+        )
+        low_threshold, high_threshold = torch.quantile(
+            flat_reliability, flat_reliability.new_tensor([0.25, 0.75])
+        )
+        correlations.append(correlation)
+        high_errors.append(flat_error[flat_reliability >= high_threshold].mean())
+        low_errors.append(flat_error[flat_reliability <= low_threshold].mean())
+    return {
+        "error_correlation": float(torch.stack(correlations).mean().item()),
+        "error_high_reliability": float(torch.stack(high_errors).mean().item()),
+        "error_low_reliability": float(torch.stack(low_errors).mean().item()),
+    }
+
+
+def _gate_statistics(gate):
+    detached = gate.detach().float()
+    return {
+        "mean": float(detached.mean().item()),
+        "std": float(detached.std(unbiased=False).item()),
+        "fraction_lt_0_1": float(detached.lt(0.1).float().mean().item()),
+        "fraction_gt_0_9": float(detached.gt(0.9).float().mean().item()),
+    }
+
+
+def _module_gradient_norm(module):
+    squared = sum(
+        float(parameter.grad.detach().float().square().sum().item())
+        for parameter in module.parameters()
+        if parameter.grad is not None
+    )
+    return squared ** 0.5
+
+
+def _region_attention_loss(prediction, target, logits):
+    prediction = prediction.clamp(1e-6, 1.0 - 1e-6)
+    intersection = (prediction * target).flatten(1).sum(dim=1)
+    denominator = prediction.flatten(1).sum(dim=1) + target.flatten(1).sum(dim=1)
+    dice = 1.0 - ((2.0 * intersection + 1e-5) / (denominator + 1e-5)).mean()
+    bce = F.binary_cross_entropy_with_logits(logits, target)
+    return dice + bce, 1.0 - dice
+
+
+def _heteroscedastic_latent_loss(prediction, target, log_variance):
+    prediction_normalized = F.normalize(prediction, p=2, dim=1, eps=1e-6)
+    target_normalized = F.normalize(target.detach(), p=2, dim=1, eps=1e-6)
+    absolute_error = torch.abs(prediction_normalized - target_normalized)
+    return (absolute_error * torch.exp(-log_variance) + log_variance).mean()
+
+
+def _tensor_statistics(tensor, percentiles=False):
+    values = tensor.detach().float().flatten()
+    result = {
+        "mean": float(values.mean().item()),
+        "std": float(values.std(unbiased=False).item()),
+    }
+    if percentiles:
+        quantiles = torch.quantile(values, values.new_tensor([0.1, 0.5, 0.9]))
+        result.update(p10=float(quantiles[0]), p50=float(quantiles[1]), p90=float(quantiles[2]))
+    return result
 
 
 def _gradient_group_norms(groups):
@@ -246,6 +369,54 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     run_reconstruction_loss = AverageMeter()
     run_weighted_refine_loss = AverageMeter()
     run_weighted_reconstruction_loss = AverageMeter()
+    run_latent_loss = AverageMeter()
+    run_weighted_latent_loss = AverageMeter()
+    run_latent_scale_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_latent_cosines = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_latent_normalized_l1 = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_latent_magnitude_loss = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_latent_magnitude_loss_total = AverageMeter()
+    run_gate_metrics = {
+        scale: {name: AverageMeter() for name in ("mean", "std", "fraction_lt_0_1", "fraction_gt_0_9")}
+        for scale in ("24", "48", "96")
+    }
+    run_correction_ratios = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_raw_correction_ratios = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_pseudo_norms = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_observed_norms = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_mapper_gradient_norms = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_fusion_gradient_norms = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_region_loss = AverageMeter()
+    run_weighted_region_loss = AverageMeter()
+    run_uncertainty_loss = AverageMeter()
+    run_weighted_uncertainty_loss = AverageMeter()
+    run_region_scale_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_region_dice = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_cross_scale_ratios = {scale: AverageMeter() for scale in ("48", "96")}
+    run_upsampled_norms = {scale: AverageMeter() for scale in ("24", "48")}
+    run_uncertainty_metrics = {
+        scale: {name: AverageMeter() for name in ("mean", "std")}
+        for scale in ("24", "48", "96")
+    }
+    run_reliability_metrics = {
+        scale: {name: AverageMeter() for name in ("mean", "std", "fraction_lt_0_1", "fraction_gt_0_9")}
+        for scale in ("24", "48", "96")
+    }
+    run_region_metrics = {
+        scale: {name: AverageMeter() for name in ("mean", "std")}
+        for scale in ("24", "48", "96")
+    }
+    run_alpha = {scale: AverageMeter() for scale in ("24", "48", "96")}
+    run_teacher_residual_metrics = {
+        scale: {
+            name: AverageMeter()
+            for name in (
+                "teacher_full_norm", "teacher_no_t1c_norm", "teacher_residual_norm",
+                "relative_t1c_contribution", "pseudo_to_teacher_norm_ratio",
+            )
+        }
+        for scale in ("24", "48", "96")
+    }
     run_scale_delta_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
     run_scale_weighted_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
     run_zero_losses = {scale: AverageMeter() for scale in ("24", "48", "96")}
@@ -279,6 +450,18 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     presence_enabled = presence_config.get("enabled", False)
     recon_refine_config = getattr(args, "t1c_recon_refine", {"enabled": False})
     recon_refine_enabled = recon_refine_config.get("enabled", False)
+    latent_config = getattr(args, "latent_t1c_completion", {"enabled": False})
+    latent_enabled = latent_config.get("enabled", False)
+    if latent_enabled:
+        unwrapped_model = model.module if hasattr(model, "module") else model
+        frozen_module_names = [
+            "swinViT", "encoder1", "encoder2", "encoder3", "encoder4", "encoder10",
+            "decoder3", "decoder4", "decoder5",
+        ]
+        if not getattr(args, "_specialist_late_layers_unfrozen", False):
+            frozen_module_names.extend(("decoder1", "decoder2", "out"))
+        for module_name in frozen_module_names:
+            getattr(unwrapped_model, module_name).eval()
     reconstruction_enabled = recon_refine_enabled and recon_refine_config.get(
         "enable_t1c_reconstruction", False
     )
@@ -306,7 +489,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         ):
             getattr(unwrapped_model, module_name).eval()
     debug_config = getattr(args, "debug", {})
-    diagnostic_groups = _diagnostic_parameter_groups(model) if recon_refine_enabled else {}
+    diagnostic_groups = _diagnostic_parameter_groups(model) if (recon_refine_enabled or latent_enabled) else {}
     parameter_snapshot = (
         _sample_parameter_groups(diagnostic_groups)
         if debug_config.get("debug_parameter_updates", False)
@@ -335,6 +518,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         or compensation_enabled
         or multi_enabled
         or (cross_enabled and not cross_segmentation_only)
+        or latent_enabled
     )
     if teacher_required and teacher is None:
         raise ValueError("Knowledge distillation is enabled but no teacher was provided")
@@ -380,9 +564,9 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                         fallback_transition_counts[transition] += 1
         t1c_target = batch_data.get("t1c_target") if isinstance(batch_data, dict) else None
         x_full, target = data.cuda(args.rank), target.cuda(args.rank)
-        if reconstruction_enabled:
+        if reconstruction_enabled or latent_enabled:
             if t1c_target is None:
-                raise RuntimeError("T1c reconstruction training requires batch['t1c_target']")
+                raise RuntimeError("Latent T1c training requires aligned batch['t1c_target']")
             t1c_target = t1c_target.cuda(args.rank)
         _assert_specialist_tensor(x_full, args)
         if tumor_sampling:
@@ -399,11 +583,11 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         # selection then asks MetaTensor to decollate advanced-index metadata,
         # which can fail. Transforms are complete here and KD does not consume
         # spatial metadata, so unwrap only the KD path; legacy runs are untouched.
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled) and isinstance(x_full, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled or latent_enabled) and isinstance(x_full, MetaTensor):
             x_full = x_full.as_tensor()
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled) and isinstance(target, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled or latent_enabled) and isinstance(target, MetaTensor):
             target = target.as_tensor()
-        if reconstruction_enabled and isinstance(t1c_target, MetaTensor):
+        if (reconstruction_enabled or latent_enabled) and isinstance(t1c_target, MetaTensor):
             t1c_target = t1c_target.as_tensor()
         data, batch_mask_counts, sample_masks = apply_random_modality_mask(
             x_full, getattr(args, "missing_modality", {"enabled": False}), return_mask=True
@@ -428,7 +612,10 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             correction_state = None
             presence_logits = None
             recon_refine_outputs = None
-            if recon_refine_enabled:
+            latent_state = None
+            if latent_enabled:
+                logits, latent_state = model(data, return_latent=True)
+            elif recon_refine_enabled:
                 recon_refine_outputs = model(data, return_aux=True)
                 logits = recon_refine_outputs["final_logits"]
             elif presence_enabled:
@@ -501,6 +688,250 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                 segmentation_loss = loss_func(logits, target)
             if not recon_refine_enabled:
                 loss = segmentation_loss
+            latent_loss = logits.new_zeros(())
+            weighted_latent_loss = logits.new_zeros(())
+            latent_scale_losses = {scale: logits.new_zeros(()) for scale in ("24", "48", "96")}
+            latent_cosines = {scale: logits.new_zeros(()) for scale in ("24", "48", "96")}
+            latent_normalized_l1 = {scale: logits.new_zeros(()) for scale in ("24", "48", "96")}
+            latent_magnitude_losses = {scale: logits.new_zeros(()) for scale in ("24", "48", "96")}
+            latent_magnitude_loss_total = logits.new_zeros(())
+            gate_metrics = {}
+            correction_ratios = {}
+            raw_correction_ratios = {}
+            pseudo_norms = {}
+            observed_norms = {}
+            region_loss = logits.new_zeros(())
+            weighted_region_loss = logits.new_zeros(())
+            uncertainty_loss = logits.new_zeros(())
+            weighted_uncertainty_loss = logits.new_zeros(())
+            region_scale_losses = {scale: logits.new_zeros(()) for scale in ("24", "48", "96")}
+            region_dices = {scale: logits.new_zeros(()) for scale in ("24", "48", "96")}
+            cross_scale_ratios = {}
+            upsampled_norms = {}
+            uncertainty_metrics = {}
+            reliability_metrics = {}
+            region_metrics = {}
+            alpha_values = {}
+            teacher_residual_metrics = {}
+            hierarchical_latent = (
+                latent_enabled
+                and latent_config.get("architecture") == "hierarchical_uncertainty_region"
+            )
+            residual_teacher_enabled = (
+                hierarchical_latent
+                and latent_config.get("teacher", {}).get("type")
+                == "b1_t1c_contribution"
+            )
+            if latent_enabled:
+                if residual_teacher_enabled:
+                    teacher_full_input = torch.cat(
+                        (x_full[:, 0:1], t1c_target, x_full[:, 1:3]), dim=1
+                    )
+                    teacher_missing_input = teacher_full_input.clone()
+                    teacher_missing_input[:, 1:2] = 0
+                    with torch.no_grad():
+                        _teacher_full_logits, teacher_full_features = (
+                            forward_with_high_resolution_features(teacher, teacher_full_input)
+                        )
+                        _teacher_missing_logits, teacher_missing_features = (
+                            forward_with_high_resolution_features(teacher, teacher_missing_input)
+                        )
+                    teacher_features = {
+                        scale: teacher_full_features[scale] - teacher_missing_features[scale]
+                        for scale in latent_config["scales"]
+                    }
+                    teacher_feature_shapes = {
+                        scale: {
+                            "full": list(teacher_full_features[scale].shape),
+                            "no_t1c": list(teacher_missing_features[scale].shape),
+                            "residual": list(teacher_features[scale].shape),
+                        }
+                        for scale in latent_config["scales"]
+                    }
+                    teacher_residual_identity = {
+                        scale: torch.allclose(
+                            teacher_features[scale],
+                            teacher_full_features[scale] - teacher_missing_features[scale],
+                            rtol=1e-5,
+                            atol=1e-6,
+                        )
+                        for scale in latent_config["scales"]
+                    }
+                    for scale in latent_config["scales"]:
+                        full_norm = teacher_full_features[scale].float().norm()
+                        missing_norm = teacher_missing_features[scale].float().norm()
+                        residual_norm = teacher_features[scale].float().norm()
+                        teacher_residual_metrics[scale] = {
+                            "teacher_full_norm": full_norm,
+                            "teacher_no_t1c_norm": missing_norm,
+                            "teacher_residual_norm": residual_norm,
+                            "relative_t1c_contribution": residual_norm / (full_norm + 1e-8),
+                        }
+                    del _teacher_full_logits, _teacher_missing_logits
+                    del teacher_full_features, teacher_missing_features
+                elif hierarchical_latent:
+                    teacher_input = torch.cat(
+                        (
+                            torch.zeros_like(x_full[:, 0:1]),
+                            t1c_target,
+                            torch.zeros_like(x_full[:, 1:3]),
+                        ),
+                        dim=1,
+                    )
+                else:
+                    teacher_input = torch.cat((x_full[:, 0:1], t1c_target, x_full[:, 1:3]), dim=1)
+                if not residual_teacher_enabled:
+                    with torch.no_grad():
+                        _teacher_logits, teacher_features = forward_with_high_resolution_features(
+                            teacher, teacher_input
+                        )
+                teacher_calls += 1
+                kd_batches += 1
+                beta = float(latent_config.get("latent_beta", 1.0))
+                lambda_mag = float(latent_config.get("lambda_mag", 0.0))
+                for scale in latent_config["scales"]:
+                    cosine_loss, normalized_l1, cosine_similarity = _normalized_latent_loss(
+                        latent_state["pseudo"][scale], teacher_features[scale], beta
+                    )
+                    magnitude_loss, magnitude_ratio = _latent_magnitude_loss(
+                        latent_state["pseudo"][scale], teacher_features[scale]
+                    )
+                    if residual_teacher_enabled:
+                        teacher_residual_metrics[scale]["pseudo_to_teacher_norm_ratio"] = (
+                            magnitude_ratio
+                        )
+                    scale_loss = cosine_loss + beta * normalized_l1 + lambda_mag * magnitude_loss
+                    latent_scale_losses[scale] = scale_loss
+                    latent_cosines[scale] = cosine_similarity
+                    latent_normalized_l1[scale] = normalized_l1
+                    latent_magnitude_losses[scale] = magnitude_loss
+                    scale_weight = float(latent_config["latent_scale_weights"][scale])
+                    latent_magnitude_loss_total = (
+                        latent_magnitude_loss_total + scale_weight * magnitude_loss
+                    )
+                    latent_loss = latent_loss + scale_weight * scale_loss
+                    gate_metrics[scale] = _gate_statistics(latent_state["gates"][scale])
+                    correction_ratios[scale] = (
+                        latent_state["corrections"][scale].float().norm()
+                        / (latent_state["observed"][scale].float().norm() + 1e-8)
+                    )
+                    pseudo_norms[scale] = latent_state["pseudo"][scale].detach().float().norm()
+                    observed_norms[scale] = latent_state["observed"][scale].detach().float().norm()
+                    if hierarchical_latent:
+                        fusion_state = latent_state["fusion_states"][scale]
+                        raw_correction_ratios[scale] = (
+                            fusion_state["raw_correction"].float().norm()
+                            / (latent_state["observed"][scale].float().norm() + 1e-8)
+                        )
+                        tc_target = F.interpolate(
+                            target[:, _REGION_CHANNELS["tc"] : _REGION_CHANNELS["tc"] + 1],
+                            size=fusion_state["region_attention"].shape[2:],
+                            mode="nearest",
+                        )
+                        scale_region_loss, region_dice = _region_attention_loss(
+                            fusion_state["region_attention"], tc_target,
+                            fusion_state["region_logits"],
+                        )
+                        scale_uncertainty_loss = _heteroscedastic_latent_loss(
+                            latent_state["pseudo"][scale],
+                            teacher_features[scale],
+                            fusion_state["log_variance"],
+                        )
+                        scale_weight = float(latent_config["latent_scale_weights"][scale])
+                        region_scale_losses[scale] = scale_region_loss
+                        region_dices[scale] = region_dice
+                        region_loss = region_loss + scale_weight * scale_region_loss
+                        uncertainty_loss = uncertainty_loss + scale_weight * scale_uncertainty_loss
+                        uncertainty_metrics[scale] = _tensor_statistics(fusion_state["variance"])
+                        reliability_metrics[scale] = {
+                            **_tensor_statistics(fusion_state["reliability"]),
+                            "fraction_lt_0_1": float(
+                                fusion_state["reliability"].detach().lt(0.1).float().mean().item()
+                            ),
+                            "fraction_gt_0_9": float(
+                                fusion_state["reliability"].detach().gt(0.9).float().mean().item()
+                            ),
+                        }
+                        region_metrics[scale] = _tensor_statistics(fusion_state["region_attention"])
+                        alpha_values[scale] = fusion_state["alpha"].detach()
+                if residual_teacher_enabled and not getattr(args, "_teacher_residual_verified", False):
+                    if args.rank == 0:
+                        print("Teacher residual verification:")
+                    for scale in latent_config["scales"]:
+                        if not teacher_residual_identity[scale]:
+                            raise RuntimeError(f"Teacher residual identity failed at scale {scale}")
+                        if teacher_feature_shapes[scale]["full"] != teacher_feature_shapes[scale]["no_t1c"]:
+                            raise RuntimeError(f"Teacher full/no-T1c shape mismatch at scale {scale}")
+                        if args.rank == 0:
+                            metrics = teacher_residual_metrics[scale]
+                            print(
+                                "scale{}: VERIFIED full_norm={:.6e} noT1c_norm={:.6e} "
+                                "residual_norm={:.6e} relative_contribution={:.6f}".format(
+                                    scale,
+                                    metrics["teacher_full_norm"].item(),
+                                    metrics["teacher_no_t1c_norm"].item(),
+                                    metrics["teacher_residual_norm"].item(),
+                                    metrics["relative_t1c_contribution"].item(),
+                                )
+                            )
+                            if teacher_features[scale].float().norm().item() <= 1e-8:
+                                print(f"WARNING: teacher T1c residual is effectively zero at scale {scale}")
+                    args._teacher_residual_verified = True
+                if hierarchical_latent:
+                    upsampled_norms["24"] = (
+                        latent_state["hierarchy"]["up_P24"].detach().float().norm()
+                    )
+                    upsampled_norms["48"] = (
+                        latent_state["hierarchy"]["up_P48"].detach().float().norm()
+                    )
+                    for scale in ("48", "96"):
+                        cross_scale_ratios[scale] = (
+                            latent_state["hierarchy"][scale].float().norm()
+                            / (latent_state["observed"][scale].float().norm() + 1e-8)
+                        )
+                weighted_latent_loss = float(latent_config["lambda_latent"]) * latent_loss
+                if hierarchical_latent:
+                    weighted_region_loss = float(latent_config["lambda_region"]) * region_loss
+                    weighted_uncertainty_loss = (
+                        float(latent_config["lambda_uncertainty"]) * uncertainty_loss
+                    )
+                loss = (
+                    segmentation_loss + weighted_latent_loss + weighted_region_loss
+                    + weighted_uncertainty_loss
+                )
+                if not getattr(args, "_latent_shapes_logged", False) and args.rank == 0:
+                    print("Latent T1c feature shapes (first training batch):")
+                    for scale in latent_config["scales"]:
+                        fields = [
+                            f"F{scale}={list(latent_state['observed'][scale].shape)}",
+                            f"P{scale}={list(latent_state['pseudo'][scale].shape)}",
+                            f"T{scale}={list(teacher_features[scale].shape)}",
+                        ]
+                        if residual_teacher_enabled:
+                            fields.extend(
+                                (
+                                    f"teacher_full={teacher_feature_shapes[scale]['full']}",
+                                    f"teacher_noT1c={teacher_feature_shapes[scale]['no_t1c']}",
+                                    f"teacher_residual={teacher_feature_shapes[scale]['residual']}",
+                                )
+                            )
+                        if hierarchical_latent:
+                            fusion_state = latent_state["fusion_states"][scale]
+                            if scale == "48":
+                                fields.append(f"up_P24={list(latent_state['hierarchy']['up_P24'].shape)}")
+                            if scale == "96":
+                                fields.append(f"up_P48={list(latent_state['hierarchy']['up_P48'].shape)}")
+                            fields.extend(
+                                (
+                                    f"uncertainty={list(fusion_state['variance'].shape)}",
+                                    f"reliability={list(fusion_state['reliability'].shape)}",
+                                    f"region={list(fusion_state['region_attention'].shape)}",
+                                    f"correction={list(fusion_state['correction'].shape)}",
+                                )
+                            )
+                        fields.append(f"fused={list(latent_state['fused'][scale].shape)}")
+                        print("  Scale {}: {}".format(scale, " ".join(fields)))
+                    args._latent_shapes_logged = True
             presence_loss = logits.new_zeros(())
             presence_correct = None
             if presence_enabled:
@@ -776,10 +1207,46 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             if args.rank == 0:
                 print("Refinement-to-reconstruction gradient path: VERIFIED")
             args._reconstruction_refinement_path_verified = True
+        if latent_enabled and not getattr(args, "_latent_segmentation_graph_verified", False):
+            for scale in latent_config["scales"]:
+                if not latent_state["pseudo"][scale].requires_grad:
+                    raise RuntimeError(f"Pseudo-T1c scale {scale} is detached from autograd")
+                if not latent_state["corrections"][scale].requires_grad:
+                    raise RuntimeError(f"Correction scale {scale} is detached from autograd")
+                if not latent_state["fused"][scale].requires_grad:
+                    raise RuntimeError(f"Fused feature scale {scale} is detached from autograd")
+            if float(latent_config.get("lambda_mag", 0.0)) > 0:
+                if not latent_magnitude_loss_total.requires_grad:
+                    raise RuntimeError("Latent magnitude loss is detached from the mapper graph")
+                if args.rank == 0:
+                    print("Magnitude-loss-to-latent-mapper graph: VERIFIED")
+            if latent_config.get("fusion", {}).get("mode") == "region_enhanced":
+                for scale in latent_config["scales"]:
+                    fusion_state = latent_state["fusion_states"][scale]
+                    if not fusion_state["raw_correction"].requires_grad:
+                        raise RuntimeError(
+                            f"Region-enhanced raw correction {scale} is detached"
+                        )
+                if args.rank == 0:
+                    print("Region-enhanced correction-to-segmentation graph: VERIFIED")
+            args._latent_segmentation_graph_verified = True
         if args.amp:
             scaler.scale(loss).backward()
         else:
             loss.backward()
+        if latent_enabled:
+            if args.amp:
+                scaler.unscale_(optimizer)
+            unwrapped_model = model.module if hasattr(model, "module") else model
+            for scale in latent_config["scales"]:
+                run_mapper_gradient_norms[scale].update(
+                    _module_gradient_norm(unwrapped_model.latent_mappers[scale]),
+                    n=data.shape[0],
+                )
+                run_fusion_gradient_norms[scale].update(
+                    _module_gradient_norm(unwrapped_model.latent_fusions[scale]),
+                    n=data.shape[0],
+                )
         if (
             recon_refine_enabled
             and debug_config.get("debug_gradients", False)
@@ -816,6 +1283,61 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                     else:
                         print(f"  {group}: disabled")
             args._frozen_gradient_verified = True
+        if latent_enabled and not getattr(args, "_latent_gradient_verified", False):
+            for group in ("encoder", "segmentation_decoder", "segmentation_head"):
+                if any(parameter.grad is not None for _name, parameter in diagnostic_groups[group]):
+                    raise RuntimeError(f"Frozen specialist group '{group}' received gradients")
+            unwrapped_model = model.module if hasattr(model, "module") else model
+            for scale in latent_config["scales"]:
+                for label, module in (
+                    ("latent mapper", unwrapped_model.latent_mappers[scale]),
+                    ("fusion", unwrapped_model.latent_fusions[scale]),
+                ):
+                    if not any(
+                        parameter.grad is not None
+                        for parameter in module.parameters()
+                    ):
+                        raise RuntimeError(f"{label} {scale} received no gradients")
+                if hierarchical_latent:
+                    mapper = unwrapped_model.latent_mappers[scale]
+                    fusion = unwrapped_model.latent_fusions[scale]
+                    if scale in ("48", "96") and not any(
+                        parameter.grad is not None
+                        for parameter in mapper.context_projection.parameters()
+                    ):
+                        raise RuntimeError(f"Cross-scale projection {scale} received no gradients")
+                    for label, module in (
+                        ("uncertainty head", fusion.uncertainty_head),
+                        ("region head", fusion.region_head),
+                        ("pseudo projection", fusion.pseudo_projection),
+                    ):
+                        if not any(
+                            parameter.grad is not None
+                            for parameter in module.parameters()
+                        ):
+                            raise RuntimeError(f"{label} {scale} received no gradients")
+                    if fusion.alpha.grad is None:
+                        raise RuntimeError(f"Residual alpha {scale} received no gradients")
+            if any(parameter.grad is not None for parameter in teacher.parameters()):
+                raise RuntimeError("Frozen latent teacher received gradients")
+            if args.rank == 0:
+                print("Gradient verification:")
+                print("teacher: OK frozen")
+                print("encoder: OK frozen")
+                print("decoder: OK frozen")
+                print("segmentation_head: OK frozen")
+                for scale in latent_config["scales"]:
+                    print(f"latent mapper {scale}: gradient tensors present")
+                for scale in latent_config["scales"]:
+                    print(f"fusion {scale}: gradient tensors present")
+                print("segmentation_to_completion_path: VERIFIED")
+                if hierarchical_latent:
+                    print("cross-scale projections 48/96: gradient tensors present")
+                    print("uncertainty heads: gradient tensors present")
+                    print("region heads: gradient tensors present")
+                    print("per-module nonzero magnitude: reported by epoch gradient norms")
+                    print("segmentation_to_region_path: VERIFIED")
+            args._latent_gradient_verified = True
         if cross_segmentation_only and kd_active.any():
             unwrapped = model.module if hasattr(model, "module") else model
             compensator_ids = {
@@ -854,6 +1376,66 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         else:
             run_loss.update(loss.item(), n=args.batch_size)
         run_seg_loss.update(segmentation_loss.item(), n=data.shape[0])
+        if latent_enabled:
+            run_latent_loss.update(latent_loss.item(), n=data.shape[0])
+            run_weighted_latent_loss.update(weighted_latent_loss.item(), n=data.shape[0])
+            run_latent_magnitude_loss_total.update(
+                latent_magnitude_loss_total.item(), n=data.shape[0]
+            )
+            for scale in latent_config["scales"]:
+                run_latent_scale_losses[scale].update(
+                    latent_scale_losses[scale].item(), n=data.shape[0]
+                )
+                run_latent_cosines[scale].update(latent_cosines[scale].item(), n=data.shape[0])
+                run_latent_normalized_l1[scale].update(
+                    latent_normalized_l1[scale].item(), n=data.shape[0]
+                )
+                run_latent_magnitude_loss[scale].update(
+                    latent_magnitude_losses[scale].item(), n=data.shape[0]
+                )
+                for name, value in gate_metrics[scale].items():
+                    run_gate_metrics[scale][name].update(value, n=data.shape[0])
+                run_correction_ratios[scale].update(
+                    correction_ratios[scale].item(), n=data.shape[0]
+                )
+                if hierarchical_latent:
+                    run_raw_correction_ratios[scale].update(
+                        raw_correction_ratios[scale].item(), n=data.shape[0]
+                    )
+                run_pseudo_norms[scale].update(pseudo_norms[scale].item(), n=data.shape[0])
+                run_observed_norms[scale].update(observed_norms[scale].item(), n=data.shape[0])
+                if residual_teacher_enabled:
+                    for name, value in teacher_residual_metrics[scale].items():
+                        run_teacher_residual_metrics[scale][name].update(
+                            value.item(), n=data.shape[0]
+                        )
+                if hierarchical_latent:
+                    run_region_scale_losses[scale].update(
+                        region_scale_losses[scale].item(), n=data.shape[0]
+                    )
+                    run_region_dice[scale].update(region_dices[scale].item(), n=data.shape[0])
+                    for name, value in uncertainty_metrics[scale].items():
+                        run_uncertainty_metrics[scale][name].update(value, n=data.shape[0])
+                    for name, value in reliability_metrics[scale].items():
+                        run_reliability_metrics[scale][name].update(value, n=data.shape[0])
+                    for name, value in region_metrics[scale].items():
+                        run_region_metrics[scale][name].update(value, n=data.shape[0])
+                    run_alpha[scale].update(alpha_values[scale].item(), n=data.shape[0])
+            if hierarchical_latent:
+                run_region_loss.update(region_loss.item(), n=data.shape[0])
+                run_weighted_region_loss.update(weighted_region_loss.item(), n=data.shape[0])
+                run_uncertainty_loss.update(uncertainty_loss.item(), n=data.shape[0])
+                run_weighted_uncertainty_loss.update(
+                    weighted_uncertainty_loss.item(), n=data.shape[0]
+                )
+                for scale in ("48", "96"):
+                    run_cross_scale_ratios[scale].update(
+                        cross_scale_ratios[scale].item(), n=data.shape[0]
+                    )
+                for scale in ("24", "48"):
+                    run_upsampled_norms[scale].update(
+                        upsampled_norms[scale].item(), n=data.shape[0]
+                    )
         if recon_refine_enabled:
             run_coarse_seg_loss.update(coarse_seg_loss.item(), n=data.shape[0])
             if refinement_enabled:
@@ -907,7 +1489,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                         relative_reductions[scale].item(), n=active_samples
                     )
         if args.rank == 0:
-            if getattr(args, "finetune", {}).get("enabled", False) or b6_enabled or recon_refine_enabled:
+            if getattr(args, "finetune", {}).get("enabled", False) or b6_enabled or recon_refine_enabled or latent_enabled:
                 fields = [
                     "Epoch {}/{} {}/{}".format(epoch, args.max_epochs, idx, len(loader)),
                     "seg_loss: {:.4f}".format(segmentation_loss.item()),
@@ -1042,6 +1624,61 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                     else:
                         fields.append("reconstruction_loss: disabled")
                         fields.append("weighted_reconstruction_loss: disabled")
+                if latent_enabled:
+                    fields.extend(
+                        [
+                            "latent_loss_total: {:.4f}".format(latent_loss.item()),
+                            *[
+                                "latent_loss_{}: {:.4f}".format(
+                                    scale, latent_scale_losses[scale].item()
+                                )
+                                for scale in latent_config["scales"]
+                            ],
+                            "weighted_latent_loss: {:.4f}".format(
+                                weighted_latent_loss.item()
+                            ),
+                            *[
+                                "gate_mean_{}: {:.4f}".format(
+                                    scale, gate_metrics[scale]["mean"]
+                                )
+                                for scale in latent_config["scales"]
+                            ],
+                            *[
+                                "gate_std_{}: {:.4f}".format(
+                                    scale, gate_metrics[scale]["std"]
+                                )
+                                for scale in latent_config["scales"]
+                            ],
+                        ]
+                    )
+                    if latent_config.get("debug_latent_scales", False):
+                        fields.extend(
+                            "correction_ratio_{}: {:.6f}".format(
+                                scale, correction_ratios[scale].item()
+                            )
+                            for scale in latent_config["scales"]
+                        )
+                    if hierarchical_latent:
+                        fields.extend(
+                            [
+                                "region_loss_total: {:.4f}".format(region_loss.item()),
+                                *[
+                                    "region_loss_{}: {:.4f}".format(
+                                        scale, region_scale_losses[scale].item()
+                                    )
+                                    for scale in latent_config["scales"]
+                                ],
+                                "uncertainty_loss_total: {:.4f}".format(
+                                    uncertainty_loss.item()
+                                ),
+                                "weighted_region_loss: {:.4f}".format(
+                                    weighted_region_loss.item()
+                                ),
+                                "weighted_uncertainty_loss: {:.4f}".format(
+                                    weighted_uncertainty_loss.item()
+                                ),
+                            ]
+                        )
                 fields.extend(
                     [
                         "total_loss: {:.4f}".format(loss.item()),
@@ -1215,6 +1852,88 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             print("Parameter update diagnostics (sampled):")
             for group, value in parameter_updates.items():
                 print("  {}_relative_update={:.6e}".format(group, value))
+    if latent_enabled and args.rank == 0:
+        print("Latent T1c epoch summary:")
+        print("  segmentation_loss={:.6f}".format(run_seg_loss.avg))
+        print("  latent_loss_total={:.6f}".format(run_latent_loss.avg))
+        print("  weighted_latent_loss={:.6f}".format(run_weighted_latent_loss.avg))
+        if float(latent_config.get("lambda_mag", 0.0)) > 0:
+            print(
+                "  latent_mag_loss_total={:.6f}".format(
+                    run_latent_magnitude_loss_total.avg
+                )
+            )
+        if latent_config.get("architecture") == "hierarchical_uncertainty_region":
+            print("  region_loss_total={:.6f}".format(run_region_loss.avg))
+            print("  weighted_region_loss={:.6f}".format(run_weighted_region_loss.avg))
+            print("  uncertainty_loss_total={:.6f}".format(run_uncertainty_loss.avg))
+            print(
+                "  weighted_uncertainty_loss={:.6f}".format(
+                    run_weighted_uncertainty_loss.avg
+                )
+            )
+        for scale in latent_config["scales"]:
+            print(
+                "  scale_{}: loss={:.6f} cosine={:.6f} normalized_L1={:.6f} "
+                "magnitude_loss={:.6f} "
+                "gate_mean={:.6f} gate_std={:.6f} fraction_gate_lt_0.1={:.6f} "
+                "fraction_gate_gt_0.9={:.6f} pseudo_norm={:.6e} observed_norm={:.6e} "
+                "residual_ratio={:.6f} grad_norm_mapper={:.6e} grad_norm_fusion={:.6e}".format(
+                    scale,
+                    run_latent_scale_losses[scale].avg,
+                    run_latent_cosines[scale].avg,
+                    run_latent_normalized_l1[scale].avg,
+                    run_latent_magnitude_loss[scale].avg,
+                    run_gate_metrics[scale]["mean"].avg,
+                    run_gate_metrics[scale]["std"].avg,
+                    run_gate_metrics[scale]["fraction_lt_0_1"].avg,
+                    run_gate_metrics[scale]["fraction_gt_0_9"].avg,
+                    run_pseudo_norms[scale].avg,
+                    run_observed_norms[scale].avg,
+                    run_correction_ratios[scale].avg,
+                    run_mapper_gradient_norms[scale].avg,
+                    run_fusion_gradient_norms[scale].avg,
+                )
+            )
+            if latent_config.get("architecture") == "hierarchical_uncertainty_region":
+                print(
+                    "    region_loss={:.6f} region_dice={:.6f} uncertainty_mean={:.6f} "
+                    "uncertainty_std={:.6f} reliability_mean={:.6f} reliability_std={:.6f} "
+                    "reliability_lt_0.1={:.6f} reliability_gt_0.9={:.6f} "
+                    "region_mean={:.6f} region_std={:.6f} alpha={:.6f} "
+                    "raw_correction_ratio={:.6f}".format(
+                        run_region_scale_losses[scale].avg,
+                        run_region_dice[scale].avg,
+                        run_uncertainty_metrics[scale]["mean"].avg,
+                        run_uncertainty_metrics[scale]["std"].avg,
+                        run_reliability_metrics[scale]["mean"].avg,
+                        run_reliability_metrics[scale]["std"].avg,
+                        run_reliability_metrics[scale]["fraction_lt_0_1"].avg,
+                        run_reliability_metrics[scale]["fraction_gt_0_9"].avg,
+                        run_region_metrics[scale]["mean"].avg,
+                        run_region_metrics[scale]["std"].avg,
+                        run_alpha[scale].avg,
+                        run_raw_correction_ratios[scale].avg,
+                    )
+                )
+            if latent_config.get("teacher", {}).get("type") == "b1_t1c_contribution":
+                teacher_metrics = run_teacher_residual_metrics[scale]
+                print(
+                    "    teacher_full_norm={:.6e} teacher_noT1c_norm={:.6e} "
+                    "teacher_t1c_residual_norm={:.6e} relative_t1c_contribution={:.6f} "
+                    "pseudo_to_teacher_norm_ratio={:.6f}".format(
+                        teacher_metrics["teacher_full_norm"].avg,
+                        teacher_metrics["teacher_no_t1c_norm"].avg,
+                        teacher_metrics["teacher_residual_norm"].avg,
+                        teacher_metrics["relative_t1c_contribution"].avg,
+                        teacher_metrics["pseudo_to_teacher_norm_ratio"].avg,
+                    )
+                )
+        if latent_config.get("architecture") == "hierarchical_uncertainty_region":
+            print("  cross_scale_ratio_48={:.6f}".format(run_cross_scale_ratios["48"].avg))
+            print("  cross_scale_ratio_96={:.6f}".format(run_cross_scale_ratios["96"].avg))
+            print("  norm_up_P24={:.6e}".format(run_upsampled_norms["24"].avg))
+            print("  norm_up_P48={:.6e}".format(run_upsampled_norms["48"].avg))
     if teacher is not None:
         if any(parameter.requires_grad or parameter.grad is not None for parameter in teacher.parameters()):
             raise RuntimeError("Frozen KD teacher acquired gradients")
@@ -1239,6 +1958,76 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         "weighted_reconstruction_loss": (
             float(run_weighted_reconstruction_loss.avg) if reconstruction_enabled else None
         ),
+        "latent_loss": float(run_latent_loss.avg),
+        "weighted_latent_loss": float(run_weighted_latent_loss.avg),
+        "latent_mag_loss_total": float(run_latent_magnitude_loss_total.avg),
+        "region_loss": float(run_region_loss.avg),
+        "weighted_region_loss": float(run_weighted_region_loss.avg),
+        "uncertainty_loss": float(run_uncertainty_loss.avg),
+        "weighted_uncertainty_loss": float(run_weighted_uncertainty_loss.avg),
+        "cross_scale_ratios": {
+            scale: float(run_cross_scale_ratios[scale].avg) for scale in ("48", "96")
+        },
+        "upsampled_norms": {
+            scale: float(run_upsampled_norms[scale].avg) for scale in ("24", "48")
+        },
+        "latent_scales": {
+            scale: {
+                "loss": float(run_latent_scale_losses[scale].avg),
+                "cosine_similarity": float(run_latent_cosines[scale].avg),
+                "normalized_L1": float(run_latent_normalized_l1[scale].avg),
+                "magnitude_loss": float(run_latent_magnitude_loss[scale].avg),
+                "gate_mean": float(run_gate_metrics[scale]["mean"].avg),
+                "gate_std": float(run_gate_metrics[scale]["std"].avg),
+                "fraction_gate_lt_0_1": float(
+                    run_gate_metrics[scale]["fraction_lt_0_1"].avg
+                ),
+                "fraction_gate_gt_0_9": float(
+                    run_gate_metrics[scale]["fraction_gt_0_9"].avg
+                ),
+                "correction_to_observed_norm_ratio": float(
+                    run_correction_ratios[scale].avg
+                ),
+                "raw_correction_to_observed_norm_ratio": float(
+                    run_raw_correction_ratios[scale].avg
+                ),
+                "pseudo_norm": float(run_pseudo_norms[scale].avg),
+                "observed_norm": float(run_observed_norms[scale].avg),
+                "grad_norm_mapper": float(run_mapper_gradient_norms[scale].avg),
+                "grad_norm_fusion": float(run_fusion_gradient_norms[scale].avg),
+                "region_loss": float(run_region_scale_losses[scale].avg),
+                "region_dice": float(run_region_dice[scale].avg),
+                "uncertainty_mean": float(run_uncertainty_metrics[scale]["mean"].avg),
+                "uncertainty_std": float(run_uncertainty_metrics[scale]["std"].avg),
+                "reliability_mean": float(run_reliability_metrics[scale]["mean"].avg),
+                "reliability_std": float(run_reliability_metrics[scale]["std"].avg),
+                "reliability_fraction_lt_0_1": float(
+                    run_reliability_metrics[scale]["fraction_lt_0_1"].avg
+                ),
+                "reliability_fraction_gt_0_9": float(
+                    run_reliability_metrics[scale]["fraction_gt_0_9"].avg
+                ),
+                "region_attention_mean": float(run_region_metrics[scale]["mean"].avg),
+                "region_attention_std": float(run_region_metrics[scale]["std"].avg),
+                "alpha": float(run_alpha[scale].avg),
+                "teacher_full_norm": float(
+                    run_teacher_residual_metrics[scale]["teacher_full_norm"].avg
+                ),
+                "teacher_no_t1c_norm": float(
+                    run_teacher_residual_metrics[scale]["teacher_no_t1c_norm"].avg
+                ),
+                "teacher_residual_norm": float(
+                    run_teacher_residual_metrics[scale]["teacher_residual_norm"].avg
+                ),
+                "relative_t1c_contribution": float(
+                    run_teacher_residual_metrics[scale]["relative_t1c_contribution"].avg
+                ),
+                "pseudo_to_teacher_norm_ratio": float(
+                    run_teacher_residual_metrics[scale]["pseudo_to_teacher_norm_ratio"].avg
+                ),
+            }
+            for scale in ("24", "48", "96")
+        },
         "gradient_norms": gradient_norms,
         "parameter_updates": parameter_updates,
         "kd_loss": float(run_kd_loss.avg),
@@ -1317,6 +2106,7 @@ def val_epoch(
     post_pred=None,
     modality_mask=None,
     condition_name="all",
+    teacher=None,
 ):
     model.eval()
     start_time = time.time()
@@ -1328,6 +2118,58 @@ def val_epoch(
     reconstruction_enabled = recon_refine_enabled and recon_refine_config.get(
         "enable_t1c_reconstruction", False
     )
+    latent_config = getattr(args, "latent_t1c_completion", {})
+    latent_enabled = latent_config.get("enabled", False)
+    latent_diagnostics = latent_enabled and teacher is not None
+    hierarchical_latent = (
+        latent_enabled
+        and latent_config.get("architecture") == "hierarchical_uncertainty_region"
+    )
+    latent_meters = {
+        scale: {
+            name: AverageMeter()
+            for name in (
+                "cosine_similarity", "normalized_L1", "magnitude_loss", "mean", "std",
+                "fraction_lt_0_1", "fraction_gt_0_9",
+            )
+        }
+        for scale in ("24", "48", "96")
+    }
+    hierarchical_meters = {
+        scale: {
+            name: AverageMeter()
+            for name in (
+                "uncertainty_mean", "uncertainty_std", "reliability_mean",
+                "reliability_std", "reliability_p10", "reliability_p50",
+                "reliability_p90", "reliability_fraction_lt_0_1",
+                "reliability_fraction_gt_0_9", "region_attention_mean", "region_attention_std",
+                "region_dice", "correction_ratio", "raw_correction_ratio", "alpha",
+            )
+        }
+        for scale in ("24", "48", "96")
+    }
+    validation_cross_scale = {scale: AverageMeter() for scale in ("48", "96")}
+    validation_reliability_calibration = {
+        scale: {
+            name: AverageMeter()
+            for name in (
+                "error_correlation",
+                "error_high_reliability",
+                "error_low_reliability",
+            )
+        }
+        for scale in ("24", "48", "96")
+    }
+    validation_teacher_residual = {
+        scale: {
+            name: AverageMeter()
+            for name in (
+                "teacher_full_norm", "teacher_no_t1c_norm", "teacher_residual_norm",
+                "relative_t1c_contribution", "pseudo_to_teacher_norm_ratio",
+            )
+        }
+        for scale in ("24", "48", "96")
+    }
 
     with torch.no_grad():
         for idx, batch_data in enumerate(loader):
@@ -1359,6 +2201,159 @@ def val_epoch(
                         run_reconstruction_mae.update(float(np.mean(mae_values)))
                     else:
                         run_reconstruction_mae.update(reconstruction_mae.item())
+                if latent_diagnostics:
+                    spatial_size = (args.roi_x, args.roi_y, args.roi_z)
+                    slices = tuple(
+                        slice((size - roi) // 2, (size - roi) // 2 + roi)
+                        for size, roi in zip(data.shape[2:], spatial_size)
+                    )
+                    student_crop = data[(slice(None), slice(None), *slices)]
+                    t1c_crop = batch_data["t1c_target"].cuda(args.rank)[
+                        (slice(None), slice(None), *slices)
+                    ]
+                    _latent_logits, latent_state = model(student_crop, return_latent=True)
+                    residual_teacher_enabled = (
+                        hierarchical_latent
+                        and latent_config.get("teacher", {}).get("type")
+                        == "b1_t1c_contribution"
+                    )
+                    if residual_teacher_enabled:
+                        teacher_full_input = torch.cat(
+                            (student_crop[:, 0:1], t1c_crop, student_crop[:, 1:3]), dim=1
+                        )
+                        teacher_missing_input = teacher_full_input.clone()
+                        teacher_missing_input[:, 1:2] = 0
+                        _teacher_full_logits, teacher_full_features = (
+                            forward_with_high_resolution_features(teacher, teacher_full_input)
+                        )
+                        _teacher_missing_logits, teacher_missing_features = (
+                            forward_with_high_resolution_features(teacher, teacher_missing_input)
+                        )
+                        teacher_features = {
+                            scale: teacher_full_features[scale] - teacher_missing_features[scale]
+                            for scale in latent_config["scales"]
+                        }
+                    elif hierarchical_latent:
+                        teacher_input = torch.cat(
+                            (
+                                torch.zeros_like(student_crop[:, 0:1]),
+                                t1c_crop,
+                                torch.zeros_like(student_crop[:, 1:3]),
+                            ),
+                            dim=1,
+                        )
+                    else:
+                        teacher_input = torch.cat(
+                            (student_crop[:, 0:1], t1c_crop, student_crop[:, 1:3]), dim=1
+                        )
+                    if not residual_teacher_enabled:
+                        _teacher_logits, teacher_features = forward_with_high_resolution_features(
+                            teacher, teacher_input
+                        )
+                    for scale in latent_config["scales"]:
+                        _cosine_loss, normalized_l1, cosine_similarity = _normalized_latent_loss(
+                            latent_state["pseudo"][scale],
+                            teacher_features[scale],
+                            latent_config.get("latent_beta", 1.0),
+                        )
+                        magnitude_loss, magnitude_ratio = _latent_magnitude_loss(
+                            latent_state["pseudo"][scale], teacher_features[scale]
+                        )
+                        statistics = _gate_statistics(latent_state["gates"][scale])
+                        latent_meters[scale]["cosine_similarity"].update(
+                            cosine_similarity.item(), n=data.shape[0]
+                        )
+                        latent_meters[scale]["normalized_L1"].update(
+                            normalized_l1.item(), n=data.shape[0]
+                        )
+                        latent_meters[scale]["magnitude_loss"].update(
+                            magnitude_loss.item(), n=data.shape[0]
+                        )
+                        if residual_teacher_enabled:
+                            full_norm = teacher_full_features[scale].float().norm()
+                            missing_norm = teacher_missing_features[scale].float().norm()
+                            residual_norm = teacher_features[scale].float().norm()
+                            values = {
+                                "teacher_full_norm": full_norm.item(),
+                                "teacher_no_t1c_norm": missing_norm.item(),
+                                "teacher_residual_norm": residual_norm.item(),
+                                "relative_t1c_contribution": (
+                                    residual_norm / (full_norm + 1e-8)
+                                ).item(),
+                                "pseudo_to_teacher_norm_ratio": (
+                                    magnitude_ratio.item()
+                                ),
+                            }
+                            for name, value in values.items():
+                                validation_teacher_residual[scale][name].update(
+                                    value, n=data.shape[0]
+                                )
+                        for name, value in statistics.items():
+                            latent_meters[scale][name].update(value, n=data.shape[0])
+                        if hierarchical_latent:
+                            fusion_state = latent_state["fusion_states"][scale]
+                            calibration = _reliability_calibration_statistics(
+                                latent_state["pseudo"][scale],
+                                teacher_features[scale],
+                                fusion_state["reliability"],
+                            )
+                            for name, value in calibration.items():
+                                validation_reliability_calibration[scale][name].update(
+                                    value, n=data.shape[0]
+                                )
+                            uncertainty_stats = _tensor_statistics(fusion_state["variance"])
+                            reliability_stats = _tensor_statistics(
+                                fusion_state["reliability"], percentiles=True
+                            )
+                            region_stats = _tensor_statistics(fusion_state["region_attention"])
+                            tc_crop = target[(slice(None), slice(0, 1), *slices)]
+                            tc_scale = F.interpolate(
+                                tc_crop,
+                                size=fusion_state["region_attention"].shape[2:],
+                                mode="nearest",
+                            )
+                            _region_loss, region_dice = _region_attention_loss(
+                                fusion_state["region_attention"], tc_scale,
+                                fusion_state["region_logits"],
+                            )
+                            values = {
+                                "uncertainty_mean": uncertainty_stats["mean"],
+                                "uncertainty_std": uncertainty_stats["std"],
+                                "reliability_mean": reliability_stats["mean"],
+                                "reliability_std": reliability_stats["std"],
+                                "reliability_p10": reliability_stats["p10"],
+                                "reliability_p50": reliability_stats["p50"],
+                                "reliability_p90": reliability_stats["p90"],
+                                "reliability_fraction_lt_0_1": float(
+                                    fusion_state["reliability"].lt(0.1).float().mean().item()
+                                ),
+                                "reliability_fraction_gt_0_9": float(
+                                    fusion_state["reliability"].gt(0.9).float().mean().item()
+                                ),
+                                "region_attention_mean": region_stats["mean"],
+                                "region_attention_std": region_stats["std"],
+                                "region_dice": float(region_dice.item()),
+                                "correction_ratio": float(
+                                    fusion_state["correction"].float().norm().item()
+                                    / (latent_state["observed"][scale].float().norm().item() + 1e-8)
+                                ),
+                                "raw_correction_ratio": float(
+                                    fusion_state["raw_correction"].float().norm().item()
+                                    / (latent_state["observed"][scale].float().norm().item() + 1e-8)
+                                ),
+                                "alpha": float(fusion_state["alpha"].item()),
+                            }
+                            for name, value in values.items():
+                                hierarchical_meters[scale][name].update(value, n=data.shape[0])
+                    if hierarchical_latent:
+                        for scale in ("48", "96"):
+                            validation_cross_scale[scale].update(
+                                float(
+                                    latent_state["hierarchy"][scale].float().norm().item()
+                                    / (latent_state["observed"][scale].float().norm().item() + 1e-8)
+                                ),
+                                n=data.shape[0],
+                            )
             _assert_specialist_output(logits, args)
             val_labels_list = decollate_batch(target)
             val_outputs_list = decollate_batch(logits)
@@ -1423,6 +2418,77 @@ def val_epoch(
         if not hasattr(args, "_validation_reconstruction_mae"):
             args._validation_reconstruction_mae = {}
         args._validation_reconstruction_mae[condition_name] = float(run_reconstruction_mae.avg)
+    if latent_diagnostics:
+        args._validation_latent_metrics[condition_name] = {
+            "latent": {
+                scale: {
+                    "cosine_similarity": float(latent_meters[scale]["cosine_similarity"].avg),
+                    "normalized_L1": float(latent_meters[scale]["normalized_L1"].avg),
+                    "magnitude_loss": float(latent_meters[scale]["magnitude_loss"].avg),
+                    "pseudo_to_teacher_norm_ratio": float(
+                        validation_teacher_residual[scale][
+                            "pseudo_to_teacher_norm_ratio"
+                        ].avg
+                    ),
+                }
+                for scale in latent_config["scales"]
+            },
+            "gates": {
+                scale: {
+                    "mean": float(latent_meters[scale]["mean"].avg),
+                    "std": float(latent_meters[scale]["std"].avg),
+                    "fraction_lt_0_1": float(latent_meters[scale]["fraction_lt_0_1"].avg),
+                    "fraction_gt_0_9": float(latent_meters[scale]["fraction_gt_0_9"].avg),
+                }
+                for scale in latent_config["scales"]
+            },
+        }
+        if hierarchical_latent:
+            args._validation_latent_metrics[condition_name].update(
+                hierarchical={
+                    scale: {
+                        name: float(meter.avg)
+                        for name, meter in hierarchical_meters[scale].items()
+                    }
+                    for scale in latent_config["scales"]
+                },
+                cross_scale={
+                    scale: float(validation_cross_scale[scale].avg)
+                    for scale in ("48", "96")
+                },
+                teacher_residual={
+                    scale: {
+                        name: float(meter.avg)
+                        for name, meter in validation_teacher_residual[scale].items()
+                    }
+                    for scale in latent_config["scales"]
+                },
+                reliability_calibration={
+                    scale: {
+                        name: float(meter.avg)
+                        for name, meter in validation_reliability_calibration[scale].items()
+                    }
+                    for scale in latent_config["scales"]
+                },
+                fusion={
+                    scale: {
+                        "alpha": float(hierarchical_meters[scale]["alpha"].avg),
+                        "region_mean": float(
+                            hierarchical_meters[scale]["region_attention_mean"].avg
+                        ),
+                        "reliability_mean": float(
+                            hierarchical_meters[scale]["reliability_mean"].avg
+                        ),
+                        "raw_correction_ratio": float(
+                            hierarchical_meters[scale]["raw_correction_ratio"].avg
+                        ),
+                        "final_correction_ratio": float(
+                            hierarchical_meters[scale]["correction_ratio"].avg
+                        ),
+                    }
+                    for scale in latent_config["scales"]
+                },
+            )
     return run_acc.avg
 
 
@@ -1510,13 +2576,15 @@ def _selected_validation_mean(
 
 
 def validate_modality_conditions(
-    model, loader, epoch, acc_func, args, model_inferer, post_sigmoid, post_pred, conditions=None
+    model, loader, epoch, acc_func, args, model_inferer, post_sigmoid, post_pred,
+    conditions=None, teacher=None
 ):
     if conditions is None:
         conditions = _post_training_validation_conditions(args)
     results = {}
     args._validation_reconstruction_mae = {}
     args._validation_coarse_results = {}
+    args._validation_latent_metrics = {}
     for name, mask in conditions:
         results[name] = val_epoch(
             model,
@@ -1529,6 +2597,7 @@ def validate_modality_conditions(
             post_pred=post_pred,
             modality_mask=mask,
             condition_name=name,
+            teacher=teacher,
         )
     return results
 
@@ -1543,6 +2612,8 @@ def _metrics_record(
     coarse_results=None,
     recon_refine_config=None,
     learning_rate=None,
+    latent_config=None,
+    latent_metrics=None,
 ):
     record = {"epoch": epoch}
     for name, values in results.items():
@@ -1570,6 +2641,36 @@ def _metrics_record(
     if reconstruction_mae is not None:
         record["reconstruction_MAE"] = float(reconstruction_mae)
     recon_refine_config = recon_refine_config or {}
+    latent_config = latent_config or {}
+    if latent_config.get("enabled", False) and "all" in results:
+        values = results["all"]
+        baseline = latent_config["baseline_metrics"]
+        segmentation = {
+            "ET": float(values[_REGION_CHANNELS["et"]]),
+            "TC": float(values[_REGION_CHANNELS["tc"]]),
+            "WT": float(values[_REGION_CHANNELS["wt"]]),
+            "mean": float(np.mean(values)),
+            "ET_TC_mean": _selection_score(values, "et_tc_mean"),
+        }
+        record["learning_rate"] = learning_rate
+        record["segmentation"] = segmentation
+        record["delta_vs_baseline"] = {
+            name: segmentation[name] - float(baseline[name])
+            for name in ("ET", "TC", "WT", "ET_TC_mean")
+        }
+        diagnostics = (latent_metrics or {}).get("all", {})
+        record["latent"] = diagnostics.get("latent", {})
+        record["gates"] = diagnostics.get("gates", {})
+        if latent_config.get("architecture") == "hierarchical_uncertainty_region":
+            record["hierarchical"] = diagnostics.get("hierarchical", {})
+            record["cross_scale"] = diagnostics.get("cross_scale", {})
+            record["teacher_residual"] = diagnostics.get("teacher_residual", {})
+            record["reliability_calibration"] = diagnostics.get(
+                "reliability_calibration", {}
+            )
+            record["fusion"] = diagnostics.get("fusion", {})
+        record["selection_metric"] = "et_tc_mean"
+        record["selection_score"] = segmentation["ET_TC_mean"]
     if recon_refine_config.get("enabled", False) and "all" in results:
         final_values = results["all"]
         coarse_values = (coarse_results or {}).get("all")
@@ -1631,6 +2732,77 @@ def _log_validation_summary(epoch, results, args):
                 np.mean(values),
             )
         )
+    latent_config = getattr(args, "latent_t1c_completion", {})
+    if latent_config.get("enabled", False) and "all" in results:
+        values = results["all"]
+        baseline = latent_config["baseline_metrics"]
+        observed = {
+            "ET": float(values[_REGION_CHANNELS["et"]]),
+            "TC": float(values[_REGION_CHANNELS["tc"]]),
+            "WT": float(values[_REGION_CHANNELS["wt"]]),
+            "ET_TC_mean": _selection_score(values, "et_tc_mean"),
+        }
+        print(
+            "Baseline: ET={ET:.7f} TC={TC:.7f} WT={WT:.7f} ET_TC={ET_TC_mean:.10f}".format(
+                **baseline
+            )
+        )
+        print("Delta versus baseline:")
+        for name in ("ET", "TC", "WT", "ET_TC_mean"):
+            print("  delta_{}={:+.7f}".format(name, observed[name] - float(baseline[name])))
+        diagnostics = getattr(args, "_validation_latent_metrics", {}).get("all", {})
+        for scale, metrics in diagnostics.get("latent", {}).items():
+            gates = diagnostics["gates"][scale]
+            print(
+                "  scale_{}: cosine_similarity={:.6f} normalized_L1={:.6f} "
+                "magnitude_loss={:.6f} pseudo_to_teacher_norm_ratio={:.6f} "
+                "gate_mean={:.6f} gate_std={:.6f} gate_lt_0.1={:.6f} gate_gt_0.9={:.6f}".format(
+                    scale, metrics["cosine_similarity"], metrics["normalized_L1"],
+                    metrics.get("magnitude_loss", 0.0),
+                    metrics.get("pseudo_to_teacher_norm_ratio", 0.0),
+                    gates["mean"], gates["std"], gates["fraction_lt_0_1"],
+                    gates["fraction_gt_0_9"],
+                )
+            )
+        for scale, metrics in diagnostics.get("hierarchical", {}).items():
+            print(
+                "  hierarchical_{}: uncertainty={:.6f}±{:.6f} reliability={:.6f}±{:.6f} "
+                "reliability_p10/p50/p90={:.6f}/{:.6f}/{:.6f} region={:.6f}±{:.6f} "
+                "region_dice={:.6f} raw_correction_ratio={:.6f} "
+                "correction_ratio={:.6f} alpha={:.6f}".format(
+                    scale,
+                    metrics["uncertainty_mean"], metrics["uncertainty_std"],
+                    metrics["reliability_mean"], metrics["reliability_std"],
+                    metrics["reliability_p10"], metrics["reliability_p50"],
+                    metrics["reliability_p90"], metrics["region_attention_mean"],
+                    metrics["region_attention_std"], metrics["region_dice"],
+                    metrics.get("raw_correction_ratio", 0.0),
+                    metrics["correction_ratio"], metrics["alpha"],
+                )
+            )
+        for scale, metrics in diagnostics.get("reliability_calibration", {}).items():
+            print(
+                "  reliability_calibration_{}: corr(R,-E)={:.6f} "
+                "error_high={:.6f} error_low={:.6f}".format(
+                    scale,
+                    metrics["error_correlation"],
+                    metrics["error_high_reliability"],
+                    metrics["error_low_reliability"],
+                )
+            )
+        for scale, value in diagnostics.get("cross_scale", {}).items():
+            print(f"  cross_scale_ratio_{scale}={value:.6f}")
+        for scale, metrics in diagnostics.get("teacher_residual", {}).items():
+            print(
+                "  teacher_residual_{}: full_norm={:.6e} noT1c_norm={:.6e} "
+                "residual_norm={:.6e} relative_contribution={:.6f} "
+                "pseudo_to_teacher_norm_ratio={:.6f}".format(
+                    scale,
+                    metrics["teacher_full_norm"], metrics["teacher_no_t1c_norm"],
+                    metrics["teacher_residual_norm"], metrics["relative_t1c_contribution"],
+                    metrics["pseudo_to_teacher_norm_ratio"],
+                )
+            )
     recon_config = getattr(args, "t1c_recon_refine", {})
     if recon_config.get("enabled", False) and "all" in results:
         final_values = results["all"]
@@ -1786,6 +2958,8 @@ def _save_validation_metrics(epoch, results, args, filename=None):
                 coarse_results=getattr(args, "_validation_coarse_results", {}),
                 recon_refine_config=getattr(args, "t1c_recon_refine", {}),
                 learning_rate=getattr(args, "_current_learning_rate", None),
+                latent_config=getattr(args, "latent_t1c_completion", {}),
+                latent_metrics=getattr(args, "_validation_latent_metrics", {}),
             ),
             stream,
             indent=2,
@@ -1851,7 +3025,8 @@ def run_training(
             torch.distributed.barrier()
         epoch_time = time.time()
         validation_results = validate_modality_conditions(
-            model, val_loader, 0, acc_func, args, model_inferer, post_sigmoid, post_pred
+            model, val_loader, 0, acc_func, args, model_inferer, post_sigmoid, post_pred,
+            teacher=teacher,
         )
         if args.rank == 0:
             _log_validation_summary(0, validation_results, args)
@@ -1890,6 +3065,7 @@ def run_training(
         val_acc_max = float(initial_best_metric)
     best_epoch = -1 if initial_best_epoch is None else int(initial_best_epoch)
     best_b6_metrics = None
+    best_region_metrics = {"ET": -float("inf"), "TC": -float("inf"), "ET_TC_mean": -float("inf")}
     last_val_acc = np.zeros(3)
     if args.rank == 0 and getattr(args, "drop_channel", -1) >= 0:
         print(
@@ -1897,6 +3073,29 @@ def run_training(
             "training still uses all channels. Use --drop_channel -1 for standard val Dice."
         )
     for epoch in range(start_epoch, args.max_epochs):
+        unfreeze_config = getattr(args, "specialist_unfreeze", {})
+        if (
+            unfreeze_config.get("enabled", False)
+            and epoch >= int(unfreeze_config["start_epoch"])
+            and not getattr(args, "_specialist_late_layers_unfrozen", False)
+        ):
+            unwrapped = model.module if hasattr(model, "module") else model
+            unfrozen_parameters = []
+            for module in (unwrapped.decoder1, unwrapped.decoder2, unwrapped.out):
+                module.requires_grad_(True)
+                unfrozen_parameters.extend(module.parameters())
+            optimizer.add_param_group(
+                {"params": list(unfrozen_parameters), "lr": float(unfreeze_config["lr"])}
+            )
+            if scheduler is not None and hasattr(scheduler, "base_lrs"):
+                scheduler.base_lrs.append(float(unfreeze_config["lr"]))
+            args._specialist_late_layers_unfrozen = True
+            if args.rank == 0:
+                print(
+                    "Selective specialist unfreeze: decoder1, decoder2, out; lr={:.8g}".format(
+                        float(unfreeze_config["lr"])
+                    )
+                )
         if args.distributed:
             train_loader.sampler.set_epoch(epoch)
             torch.distributed.barrier()
@@ -1946,6 +3145,27 @@ def run_training(
                         metrics["weighted_reconstruction_loss"],
                         epoch,
                     )
+            if getattr(args, "latent_t1c_completion", {}).get("enabled", False):
+                writer.add_scalar("training/latent_loss", metrics.get("latent_loss", 0.0), epoch)
+                writer.add_scalar(
+                    "training/weighted_latent_loss",
+                    metrics.get("weighted_latent_loss", 0.0),
+                    epoch,
+                )
+                writer.add_scalar(
+                    "training/latent_mag_loss_total",
+                    metrics.get("latent_mag_loss_total", 0.0),
+                    epoch,
+                )
+                for scale, scale_metrics in metrics.get("latent_scales", {}).items():
+                    for name, value in scale_metrics.items():
+                        writer.add_scalar(f"training/latent_{scale}/{name}", value, epoch)
+                writer.add_scalar("training/region_loss", metrics.get("region_loss", 0.0), epoch)
+                writer.add_scalar(
+                    "training/uncertainty_loss", metrics.get("uncertainty_loss", 0.0), epoch
+                )
+                for scale, value in metrics.get("cross_scale_ratios", {}).items():
+                    writer.add_scalar(f"training/cross_scale_ratio_{scale}", value, epoch)
             if getattr(args, "experiment_name", None) == "b1_t1c_focused_50_50":
                 writer.add_scalar(
                     "training/trainable_parameter_count",
@@ -2063,6 +3283,7 @@ def run_training(
                 post_sigmoid,
                 post_pred,
                 conditions=_training_validation_conditions(args),
+                teacher=teacher,
             )
 
             if args.rank == 0:
@@ -2122,6 +3343,39 @@ def run_training(
                             writer.add_scalar(
                                 "validation/ET_TC_selection_score", selection_score, epoch
                             )
+                    latent_diagnostics = getattr(args, "_validation_latent_metrics", {}).get(
+                        selection, {}
+                    )
+                    for scale, scale_metrics in latent_diagnostics.get("latent", {}).items():
+                        for name, value in scale_metrics.items():
+                            writer.add_scalar(f"validation/latent_{scale}/{name}", value, epoch)
+                    for scale, scale_metrics in latent_diagnostics.get("gates", {}).items():
+                        for name, value in scale_metrics.items():
+                            writer.add_scalar(f"validation/gate_{scale}/{name}", value, epoch)
+                    for scale, scale_metrics in latent_diagnostics.get("hierarchical", {}).items():
+                        for name, value in scale_metrics.items():
+                            writer.add_scalar(f"validation/hierarchical_{scale}/{name}", value, epoch)
+                    for scale, value in latent_diagnostics.get("cross_scale", {}).items():
+                        writer.add_scalar(f"validation/cross_scale_ratio_{scale}", value, epoch)
+                    for scale, scale_metrics in latent_diagnostics.get("teacher_residual", {}).items():
+                        for name, value in scale_metrics.items():
+                            writer.add_scalar(
+                                f"validation/teacher_residual_{scale}/{name}", value, epoch
+                            )
+                    for scale, scale_metrics in latent_diagnostics.get(
+                        "reliability_calibration", {}
+                    ).items():
+                        for name, value in scale_metrics.items():
+                            writer.add_scalar(
+                                f"validation/reliability_calibration_{scale}/{name}",
+                                value,
+                                epoch,
+                            )
+                    for scale, scale_metrics in latent_diagnostics.get("fusion", {}).items():
+                        for name, value in scale_metrics.items():
+                            writer.add_scalar(
+                                f"validation/fusion_{scale}/{name}", value, epoch
+                            )
                     reconstruction_mae = getattr(
                         args, "_validation_reconstruction_mae", {}
                     ).get(selection)
@@ -2165,6 +3419,13 @@ def run_training(
                 if args.config is not None:
                     _save_validation_metrics(epoch, validation_results, args)
                 _log_validation_summary(epoch, validation_results, args)
+                if getattr(args, "latent_t1c_completion", {}).get("enabled", False):
+                    best_region_metrics["ET"] = max(best_region_metrics["ET"], float(Dice_ET))
+                    best_region_metrics["TC"] = max(best_region_metrics["TC"], float(Dice_TC))
+                    best_region_metrics["ET_TC_mean"] = max(
+                        best_region_metrics["ET_TC_mean"],
+                        (float(Dice_ET) + float(Dice_TC)) / 2.0,
+                    )
                 val_avg_acc, is_new_best = _selected_validation_mean(
                     validation_results,
                     selection,
@@ -2252,6 +3513,14 @@ def run_training(
                         getattr(args, "selection_metric", "et_tc_mean")
                     )
                     print("Best {} score so far: {:.6f} (epoch {})".format(metric_label, val_acc_max, best_epoch))
+                    if getattr(args, "latent_t1c_completion", {}).get("enabled", False):
+                        print(
+                            "best_ET_so_far={:.6f} best_TC_so_far={:.6f} "
+                            "best_ET_TC_so_far={:.6f} best_epoch={}".format(
+                                best_region_metrics["ET"], best_region_metrics["TC"],
+                                best_region_metrics["ET_TC_mean"], best_epoch,
+                            )
+                        )
                 elif getattr(args, "b6", {}).get("enabled", False):
                     print("Current best B6 no-T1c ET/TC score: {:.6f} (epoch {})".format(val_acc_max, best_epoch))
                 else:
@@ -2342,6 +3611,7 @@ def run_training(
             model_inferer,
             post_sigmoid,
             post_pred,
+            teacher=teacher,
         )
         if args.rank == 0:
             print("Post-training deterministic modality evaluation (best checkpoint):")

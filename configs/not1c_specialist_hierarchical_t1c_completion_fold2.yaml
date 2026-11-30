@@ -1,0 +1,115 @@
+experiment:
+  name: not1c_specialist_hierarchical_t1c_completion
+  fold: 2
+  seed: 12345
+
+data:
+  dataset: brats2024
+  data_dir: /net/cremi/abennabi/espaces/travail/trdp/SwinUNETR/data/brats2024
+  json_list: ./jsons/brats2024_folds.json
+
+output:
+  logdir: specialist_hierarchical_t1c_completion_b1_residual/fold_2
+
+specialist:
+  enabled: true
+  input_modalities: [t1n, t2w, t2f]
+  excluded_modality: t1c
+  initialize_from_scratch: false
+
+latent_t1c_completion:
+  enabled: true
+  freeze_pretrained_specialist: true
+  architecture: hierarchical_uncertainty_region
+  mapper_configs:
+    "24":
+      hidden_channels: 272
+      depth: 4
+      num_heads: 8
+      window_size: [6, 6, 6]
+      mlp_ratio: 4.0
+      use_checkpoint: true
+    "48":
+      hidden_channels: 160
+      depth: 2
+      num_heads: 4
+      window_size: [6, 6, 6]
+      mlp_ratio: 4.0
+      use_checkpoint: true
+    "96":
+      hidden_channels: 96
+      depth: 2
+      num_heads: 4
+      window_size: [4, 4, 4]
+      mlp_ratio: 4.0
+      use_checkpoint: true
+  scales: ["24", "48", "96"]
+  lambda_latent: 0.1
+  lambda_region: 0.05
+  lambda_uncertainty: 0.01
+  latent_beta: 1.0
+  latent_scale_weights: {"24": 0.2, "48": 0.3, "96": 0.5}
+  uncertainty: {logvar_min: -6.0, logvar_max: 3.0}
+  alpha_init: 0.1
+  fusion: {type: uncertainty_region_residual}
+  teacher:
+    enabled: true
+    type: b1_t1c_contribution
+    checkpoint: ./runs/b1_modality_dropout_weighted/fold_2/model.pt
+    full_condition:
+      modalities: [t1n, t1c, t2w, t2f]
+    missing_condition:
+      missing_modality: t1c
+    latent_target:
+      type: feature_difference
+  specialist_checkpoint: ./runs/t1c_missing_3ch_specialist/fold_2/best_et_tc.pt
+  baseline_metrics:
+    ET: 0.3946933
+    TC: 0.4295287
+    WT: 0.8834577
+    ET_TC_mean: 0.4121016413
+  debug_latent_scales: true
+
+specialist_unfreeze:
+  enabled: false
+  start_epoch: 20
+  modules: [late_decoder, segmentation_head]
+  lr: 0.000002
+
+model:
+  architecture: swinunetr
+  in_channels: 3
+  out_channels: 3
+  feature_size: 48
+  roi_x: 96
+  roi_y: 96
+  roi_z: 96
+  use_checkpoint: true
+
+training:
+  max_epochs: 100
+  batch_size: 1
+  workers: 8
+  optim_name: adamw
+  optim_lr: 0.00002
+  reg_weight: 0.00001
+  lrschedule: warmup_cosine
+  warmup_epochs: 5
+  squared_dice: true
+
+missing_modality:
+  enabled: false
+
+validation:
+  val_every: 5
+  # The 96^3 windowed completion mapper has a large attention workspace.
+  # Process one inference window at a time to stay within a 20 GiB GPU.
+  sw_batch_size: 1
+  infer_overlap: 0.5
+
+checkpoint:
+  save_checkpoint: true
+  save_last: true
+  selection_condition: all
+  selection_metric: et_tc_mean
+  selection_mode: max

@@ -23,6 +23,11 @@ T1C_SPECIALIST_REFINE_ONLY = "not1c_specialist_refine_only"
 T1C_SPECIALIST_RECON_ONLY_FROZEN = "not1c_specialist_multiscale_recon_only_frozen"
 T1C_SPECIALIST_REFINE_ONLY_FROZEN = "not1c_specialist_refine_only_frozen"
 T1C_SPECIALIST_RECON_GUIDED_REFINE = "not1c_specialist_frozen_recon_guided_refine"
+T1C_SPECIALIST_LATENT_FUSION = "not1c_specialist_multiscale_latent_t1c_fusion"
+T1C_SPECIALIST_HIERARCHICAL = "not1c_specialist_hierarchical_t1c_completion"
+T1C_SPECIALIST_HIERARCHICAL_CALIBRATED = (
+    "not1c_specialist_hierarchical_t1c_completion_calibrated"
+)
 SPECIALIST_EXPERIMENTS = {
     T1C_MISSING_SPECIALIST,
     "t1n_missing_3ch_specialist",
@@ -36,6 +41,9 @@ SPECIALIST_EXPERIMENTS = {
     T1C_SPECIALIST_RECON_ONLY_FROZEN,
     T1C_SPECIALIST_REFINE_ONLY_FROZEN,
     T1C_SPECIALIST_RECON_GUIDED_REFINE,
+    T1C_SPECIALIST_LATENT_FUSION,
+    T1C_SPECIALIST_HIERARCHICAL,
+    T1C_SPECIALIST_HIERARCHICAL_CALIBRATED,
 }
 SPECIALIST_EPOCH_279_CHECKPOINT = "./runs/t1c_missing_3ch_specialist/fold_2/best_et_tc.pt"
 EXPECTED_B1_MASKS = {
@@ -175,6 +183,22 @@ _T1C_RECON_REFINE_KEYS = {
     "reconstruction_init_checkpoint",
 }
 _DEBUG_KEYS = {"debug_gradients", "debug_parameter_updates"}
+_LATENT_T1C_KEYS = {
+    "enabled", "freeze_pretrained_specialist", "scales", "lambda_latent",
+    "latent_scale_weights", "latent_beta", "fusion", "specialist_checkpoint",
+    "teacher_checkpoint", "baseline_metrics", "debug_latent_scales", "architecture",
+    "mapper_configs", "lambda_region", "lambda_uncertainty", "uncertainty",
+    "alpha_init", "t1c_teacher", "teacher", "lambda_mag", "beta_region",
+}
+_LATENT_MAPPER_KEYS = {
+    "hidden_channels", "depth", "num_heads", "window_size", "mlp_ratio", "use_checkpoint"
+}
+_UNCERTAINTY_KEYS = {"logvar_min", "logvar_max"}
+_T1C_TEACHER_KEYS = {"type", "initialization", "trainable_adapter", "adapter_lr"}
+_RESIDUAL_TEACHER_KEYS = {
+    "enabled", "type", "checkpoint", "full_condition", "missing_condition", "latent_target"
+}
+_SPECIALIST_UNFREEZE_KEYS = {"enabled", "start_epoch", "modules", "lr"}
 _B5_SCALES = {
     "scale_24": {"enabled": True, "channels": 96, "weight": 0.40},
     "scale_48": {"enabled": True, "channels": 48, "weight": 0.26},
@@ -371,7 +395,189 @@ def validate_experiment_config(config):
         T1C_SPECIALIST_REFINE_ONLY_FROZEN,
         T1C_SPECIALIST_RECON_GUIDED_REFINE,
     }
-    warm_start_specialist = specialist_finetune or recon_refine_experiment
+    latent_experiment = experiment_name in {
+        T1C_SPECIALIST_LATENT_FUSION,
+        T1C_SPECIALIST_HIERARCHICAL,
+        T1C_SPECIALIST_HIERARCHICAL_CALIBRATED,
+    }
+    hierarchical_experiment = experiment_name in {
+        T1C_SPECIALIST_HIERARCHICAL,
+        T1C_SPECIALIST_HIERARCHICAL_CALIBRATED,
+    }
+    calibrated_hierarchical = (
+        experiment_name == T1C_SPECIALIST_HIERARCHICAL_CALIBRATED
+    )
+    warm_start_specialist = specialist_finetune or recon_refine_experiment or latent_experiment
+    latent_completion = config.get("latent_t1c_completion", {})
+    if not isinstance(latent_completion, dict):
+        raise ValueError("latent_t1c_completion must be a mapping")
+    unknown = set(latent_completion) - _LATENT_T1C_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in latent_t1c_completion: {', '.join(sorted(unknown))}")
+    latent_enabled = latent_completion.get("enabled", False)
+    if not isinstance(latent_enabled, bool) or latent_enabled != latent_experiment:
+        raise ValueError("latent_t1c_completion.enabled must match the latent T1c experiment")
+    if latent_enabled:
+        if latent_completion.get("freeze_pretrained_specialist") is not True:
+            raise ValueError("The initial latent T1c experiment must freeze the specialist")
+        if latent_completion.get("scales") != ["24", "48", "96"]:
+            raise ValueError("latent_t1c_completion.scales must be ['24', '48', '96']")
+        value = latent_completion.get("lambda_latent")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise ValueError("latent_t1c_completion.lambda_latent must be non-negative")
+        weights = latent_completion.get("latent_scale_weights")
+        if not isinstance(weights, dict) or set(weights) != {"24", "48", "96"}:
+            raise ValueError("latent_scale_weights must contain 24, 48, and 96")
+        if not math.isclose(sum(weights.values()), 1.0, rel_tol=0.0, abs_tol=1e-8):
+            raise ValueError("latent_scale_weights must sum to 1.0")
+        beta = latent_completion.get("latent_beta", 1.0)
+        if isinstance(beta, bool) or not isinstance(beta, (int, float)) or beta < 0:
+            raise ValueError("latent_beta must be non-negative")
+        fusion = latent_completion.get("fusion")
+        if calibrated_hierarchical:
+            expected_fusion = {
+                "type": "uncertainty_region_residual",
+                "mode": "region_enhanced",
+            }
+        elif hierarchical_experiment:
+            expected_fusion = {"type": "uncertainty_region_residual"}
+        else:
+            expected_fusion = {
+                "type": "gated_residual",
+                "spatial_attention": True,
+                "channel_attention": True,
+            }
+        if fusion != expected_fusion:
+            raise ValueError(f"latent fusion must be configured as {expected_fusion}")
+        if not latent_completion.get("specialist_checkpoint"):
+            raise ValueError("latent_t1c_completion.specialist_checkpoint is required")
+        if not latent_completion.get("teacher_checkpoint") and not latent_completion.get("teacher"):
+            raise ValueError("latent_t1c_completion requires teacher_checkpoint or teacher")
+        baseline_metrics = latent_completion.get("baseline_metrics")
+        if not isinstance(baseline_metrics, dict) or set(baseline_metrics) != {
+            "ET", "TC", "WT", "ET_TC_mean"
+        }:
+            raise ValueError("latent baseline_metrics must contain ET, TC, WT, and ET_TC_mean")
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            for value in baseline_metrics.values()
+        ):
+            raise ValueError("latent baseline_metrics values must be numeric")
+        if not isinstance(latent_completion.get("debug_latent_scales", False), bool):
+            raise ValueError("debug_latent_scales must be true or false")
+        mapper_architecture = latent_completion.get("architecture", "residual_attention")
+        if mapper_architecture not in {
+            "residual_attention", "swin_windowed", "hierarchical_uncertainty_region"
+        }:
+            raise ValueError(
+                "Unsupported latent_t1c_completion.architecture"
+            )
+        if hierarchical_experiment != (mapper_architecture == "hierarchical_uncertainty_region"):
+            raise ValueError(
+                "hierarchical experiment name must match hierarchical_uncertainty_region architecture"
+            )
+        mapper_configs = latent_completion.get("mapper_configs")
+        if mapper_architecture == "residual_attention":
+            if mapper_configs is not None:
+                raise ValueError("residual_attention must not define mapper_configs")
+        else:
+            if not isinstance(mapper_configs, dict) or set(mapper_configs) != {"24", "48", "96"}:
+                raise ValueError("swin_windowed mapper_configs must contain 24, 48, and 96")
+            for scale, mapper in mapper_configs.items():
+                if not isinstance(mapper, dict):
+                    raise ValueError(f"mapper_configs.{scale} must be a mapping")
+                unknown_mapper = set(mapper) - _LATENT_MAPPER_KEYS
+                if unknown_mapper:
+                    raise ValueError(
+                        f"Unknown mapper_configs.{scale} key(s): "
+                        + ", ".join(sorted(unknown_mapper))
+                    )
+                hidden = mapper.get("hidden_channels")
+                depth = mapper.get("depth")
+                heads = mapper.get("num_heads")
+                window = mapper.get("window_size")
+                ratio = mapper.get("mlp_ratio")
+                checkpointing = mapper.get("use_checkpoint", True)
+                if any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in (hidden, depth, heads)):
+                    raise ValueError(f"mapper_configs.{scale} widths/depth/heads must be positive integers")
+                if hidden % heads:
+                    raise ValueError(f"mapper_configs.{scale}.hidden_channels must divide evenly by num_heads")
+                if (
+                    not isinstance(window, list)
+                    or len(window) != 3
+                    or any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in window)
+                ):
+                    raise ValueError(f"mapper_configs.{scale}.window_size must be three positive integers")
+                if any(int(scale) % value for value in window):
+                    raise ValueError(f"mapper_configs.{scale}.window_size must divide scale {scale}")
+                if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or ratio <= 0:
+                    raise ValueError(f"mapper_configs.{scale}.mlp_ratio must be positive")
+                if not isinstance(checkpointing, bool):
+                    raise ValueError(f"mapper_configs.{scale}.use_checkpoint must be true or false")
+        if mapper_architecture == "hierarchical_uncertainty_region":
+            for key in ("lambda_region", "lambda_uncertainty", "alpha_init"):
+                value = latent_completion.get(key)
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                    raise ValueError(f"latent_t1c_completion.{key} must be non-negative")
+            uncertainty = latent_completion.get("uncertainty")
+            if not isinstance(uncertainty, dict) or set(uncertainty) != _UNCERTAINTY_KEYS:
+                raise ValueError("uncertainty must contain logvar_min and logvar_max")
+            if not uncertainty["logvar_min"] < uncertainty["logvar_max"]:
+                raise ValueError("uncertainty.logvar_min must be less than logvar_max")
+            magnitude_weight = latent_completion.get("lambda_mag", 0.0)
+            region_enhancement = latent_completion.get("beta_region", 1.0)
+            for key, value in (
+                ("lambda_mag", magnitude_weight),
+                ("beta_region", region_enhancement),
+            ):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                    raise ValueError(f"latent_t1c_completion.{key} must be non-negative")
+            if calibrated_hierarchical:
+                if not math.isclose(float(magnitude_weight), 0.1):
+                    raise ValueError("calibrated hierarchical experiment requires lambda_mag: 0.1")
+                if not math.isclose(float(region_enhancement), 1.0):
+                    raise ValueError("calibrated hierarchical experiment requires beta_region: 1.0")
+                if not math.isclose(float(latent_completion["alpha_init"]), 0.05):
+                    raise ValueError("calibrated hierarchical experiment requires alpha_init: 0.05")
+            residual_teacher = latent_completion.get("teacher")
+            if residual_teacher is not None:
+                if not isinstance(residual_teacher, dict) or set(residual_teacher) != _RESIDUAL_TEACHER_KEYS:
+                    raise ValueError("teacher configuration is incomplete")
+                expected_teacher = {
+                    "enabled": True,
+                    "type": "b1_t1c_contribution",
+                    "checkpoint": "./runs/b1_modality_dropout_weighted/fold_2/model.pt",
+                    "full_condition": {"modalities": ["t1n", "t1c", "t2w", "t2f"]},
+                    "missing_condition": {"missing_modality": "t1c"},
+                    "latent_target": {"type": "feature_difference"},
+                }
+                if residual_teacher != expected_teacher:
+                    raise ValueError("hierarchical B1 residual teacher configuration does not match Fold-2 B1")
+            else:
+                teacher_config = latent_completion.get("t1c_teacher")
+                if not isinstance(teacher_config, dict) or set(teacher_config) != _T1C_TEACHER_KEYS:
+                    raise ValueError("t1c_teacher configuration is incomplete")
+                if teacher_config["type"] != "b0_t1c_only_masked":
+                    raise ValueError("t1c_teacher.type must be b0_t1c_only_masked")
+                if teacher_config["initialization"] != "frozen_b0_checkpoint":
+                    raise ValueError("t1c_teacher must initialize from the frozen B0 checkpoint")
+                if teacher_config["trainable_adapter"] is not False:
+                    raise ValueError("The B0 T1c-only teacher has no trainable adapter")
+                if teacher_config["adapter_lr"] > 0.000005:
+                    raise ValueError("t1c_teacher.adapter_lr must be <= 5e-6")
+    specialist_unfreeze = config.get("specialist_unfreeze", {})
+    if not isinstance(specialist_unfreeze, dict):
+        raise ValueError("specialist_unfreeze must be a mapping")
+    unknown = set(specialist_unfreeze) - _SPECIALIST_UNFREEZE_KEYS
+    if unknown:
+        raise ValueError(f"Unknown key(s) in specialist_unfreeze: {', '.join(sorted(unknown))}")
+    if specialist_unfreeze.get("enabled", False):
+        if not latent_enabled:
+            raise ValueError("specialist_unfreeze is supported only by latent T1c completion")
+        if specialist_unfreeze.get("modules") != ["late_decoder", "segmentation_head"]:
+            raise ValueError("specialist_unfreeze.modules must be late_decoder, segmentation_head")
+        if specialist_unfreeze.get("start_epoch", -1) < 0 or specialist_unfreeze.get("lr", 0) <= 0:
+            raise ValueError("specialist_unfreeze requires non-negative start_epoch and positive lr")
     recon_refine = config.get("t1c_recon_refine", {})
     if not isinstance(recon_refine, dict):
         raise ValueError("t1c_recon_refine must be a mapping")
@@ -896,7 +1102,7 @@ def validate_experiment_config(config):
         expected_scratch = (
             recon_refine.get("init_specialist_checkpoint") is None
             if recon_refine_experiment
-            else not specialist_finetune
+            else (False if latent_experiment else not specialist_finetune)
         )
         if specialist.get("initialize_from_scratch") is not expected_scratch:
             raise ValueError(
@@ -925,17 +1131,22 @@ def validate_experiment_config(config):
         if recon_refine_experiment:
             if isinstance(optim_lr, bool) or not isinstance(optim_lr, (int, float)) or optim_lr <= 0:
                 raise ValueError("Reconstruction/refinement training.optim_lr must be positive")
-        elif optim_lr != (0.00002 if specialist_finetune else 0.0001):
+        elif optim_lr != (0.00002 if (specialist_finetune or latent_experiment) else 0.0001):
             raise ValueError(
                 "3-channel specialist requires training.optim_lr = {!r}".format(
-                    0.00002 if specialist_finetune else 0.0001
+                    0.00002 if (specialist_finetune or latent_experiment) else 0.0001
                 )
             )
         if training.get("noamp", False) is not False:
             raise ValueError("3-channel specialist requires AMP (training.noamp: false)")
         expected_validation = {
             "val_every": 5 if warm_start_specialist else 10,
-            "sw_batch_size": 4,
+            # The hierarchical 96^3 window-attention mapper cannot safely
+            # evaluate four sliding-window patches concurrently on a 20 GiB
+            # GPU. This changes inference concurrency only, not predictions.
+            "sw_batch_size": (
+                4 if calibrated_hierarchical else (1 if hierarchical_experiment else 4)
+            ),
             "infer_overlap": 0.5,
         }
         for key, expected in expected_validation.items():
@@ -1173,6 +1384,8 @@ def config_to_argparse_defaults(config):
         "b6",
         "t1c_recon_refine",
         "debug",
+        "latent_t1c_completion",
+        "specialist_unfreeze",
         "oracle_evaluation",
         "eval_only",
     }
@@ -1224,6 +1437,26 @@ def config_to_argparse_defaults(config):
             "debug_gradients": False,
             "debug_parameter_updates": False,
             **config["debug"],
+        }
+    if "latent_t1c_completion" in config:
+        defaults["latent_t1c_completion"] = {
+            "enabled": False,
+            "freeze_pretrained_specialist": False,
+            "scales": ["24", "48", "96"],
+            "lambda_latent": 0.1,
+            "latent_scale_weights": {"24": 0.2, "48": 0.3, "96": 0.5},
+            "latent_beta": 1.0,
+            "debug_latent_scales": False,
+            "architecture": "residual_attention",
+            **config["latent_t1c_completion"],
+        }
+    if "specialist_unfreeze" in config:
+        defaults["specialist_unfreeze"] = {
+            "enabled": False,
+            "start_epoch": 20,
+            "modules": ["late_decoder", "segmentation_head"],
+            "lr": 0.000002,
+            **config["specialist_unfreeze"],
         }
     if "crop_sampling" in config:
         defaults["crop_sampling"] = {"enabled": False, **config["crop_sampling"]}

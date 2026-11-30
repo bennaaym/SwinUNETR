@@ -323,6 +323,9 @@ def get_loader(args):
     reconstruction_enabled = recon_refine.get("enabled", False) and recon_refine.get(
         "enable_t1c_reconstruction", False
     )
+    reconstruction_enabled = reconstruction_enabled or getattr(
+        args, "latent_t1c_completion", {}
+    ).get("enabled", False)
     train_folds = sorted({item["fold"] for item in train_files if "fold" in item})
     validation_folds = sorted({item["fold"] for item in validation_files if "fold" in item})
     if validation_folds != [args.fold]:

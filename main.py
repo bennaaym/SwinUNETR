@@ -11,6 +11,7 @@
 
 import argparse
 import atexit
+import copy
 import os
 import random
 import sys
@@ -556,6 +557,114 @@ def main_worker(gpu, args):
             if refinement_parameters:
                 print("- ET/TC refinement branch")
 
+    latent_config = getattr(args, "latent_t1c_completion", {"enabled": False})
+    if latent_config.get("enabled", False) and not args.eval_only:
+        residual_teacher_config = latent_config.get("teacher")
+        teacher_checkpoint = (
+            residual_teacher_config["checkpoint"]
+            if residual_teacher_config is not None
+            else latent_config["teacher_checkpoint"]
+        )
+        if args.resume is None and args.checkpoint is None:
+            load_model_weights(
+                latent_config["specialist_checkpoint"],
+                model,
+                fold=args.fold,
+                role="latent T1c frozen specialist warm start",
+            )
+        for name, parameter in model.named_parameters():
+            parameter.requires_grad_(
+                name.startswith(("latent_mappers.", "latent_fusions."))
+            )
+        total_parameters = sum(parameter.numel() for parameter in model.parameters())
+        trainable_parameters = sum(
+            parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+        )
+        mapper_counts = {
+            scale: sum(parameter.numel() for parameter in model.latent_mappers[scale].parameters())
+            for scale in ("24", "48", "96")
+        }
+        fusion_counts = {
+            scale: sum(parameter.numel() for parameter in model.latent_fusions[scale].parameters())
+            for scale in ("24", "48", "96")
+        }
+        print("Latent T1c completion enabled")
+        print("Latent mapper architecture:", model.latent_mapper_architecture)
+        print("Specialist checkpoint:", latent_config["specialist_checkpoint"])
+        print("Total model parameters:", total_parameters)
+        print("Baseline specialist parameters:", total_parameters - trainable_parameters)
+        print("Student trainable parameters:", trainable_parameters)
+        print("Student frozen parameters:", total_parameters - trainable_parameters)
+        for scale in ("24", "48", "96"):
+            mapper = model.latent_mappers[scale]
+            if model.latent_mapper_architecture in {
+                "swin_windowed", "hierarchical_uncertainty_region"
+            }:
+                print(f"Scale {scale} architecture:")
+                print("  input channels:", mapper.in_channels)
+                print("  cross-scale input channels:", getattr(mapper, "context_channels", 0))
+                print("  hidden channels:", mapper.hidden_channels)
+                print("  output channels:", mapper.out_channels)
+                print("  transformer blocks:", mapper.depth)
+                print("  attention heads:", mapper.num_heads)
+                print("  window size:", "x".join(str(value) for value in mapper.window_size))
+                print("  FFN expansion ratio:", mapper.mlp_ratio)
+                print("  gradient checkpointing:", mapper.use_checkpoint)
+                print("  checkpoint mode: non-reentrant complete-layer")
+            print(f"Scale {scale} latent completion parameters:", mapper_counts[scale])
+            print(f"Scale {scale} gated fusion parameters:", fusion_counts[scale])
+            fusion = model.latent_fusions[scale]
+            projection_parameters = sum(
+                parameter.numel()
+                for module in (
+                    mapper.input_projection,
+                    mapper.output_projection,
+                    fusion.pseudo_projection,
+                )
+                for parameter in module.parameters()
+            )
+            print(f"Scale {scale} projection parameters:", projection_parameters)
+            if model.latent_mapper_architecture == "hierarchical_uncertainty_region":
+                cross_scale_parameters = 0
+                if mapper.context_projection is not None:
+                    cross_scale_parameters = sum(
+                        p.numel()
+                        for module in (mapper.context_projection, mapper.fusion_projection)
+                        for p in module.parameters()
+                    )
+                print(f"Scale {scale} cross-scale projection parameters:", cross_scale_parameters)
+                print(
+                    f"Scale {scale} uncertainty parameters:",
+                    sum(p.numel() for p in fusion.uncertainty_head.parameters()),
+                )
+                print(
+                    f"Scale {scale} region-head parameters:",
+                    sum(p.numel() for p in fusion.region_head.parameters()),
+                )
+                print(f"Scale {scale} alpha initialization:", float(fusion.alpha.detach()))
+        if latent_config.get("fusion", {}).get("mode") == "region_enhanced":
+            print("Fusion mode: region-enhanced residual fusion")
+            print(
+                "Formula: correction = alpha * reliability * "
+                "(1 + beta_region * region_attention) * pseudo_projection"
+            )
+            print("alpha initialization:", float(latent_config["alpha_init"]))
+            print("beta_region:", float(latent_config["beta_region"]))
+            print("latent magnitude loss: enabled")
+            print("lambda_mag:", float(latent_config["lambda_mag"]))
+        print("Total new trainable parameters:", trainable_parameters)
+        if model.latent_mapper_architecture in {
+            "swin_windowed", "hierarchical_uncertainty_region"
+        } and not (
+            5_000_000 <= trainable_parameters <= 25_000_000
+        ):
+            raise RuntimeError(
+                "Windowed latent mapper capacity is outside the required 5M-25M range: "
+                f"{trainable_parameters}"
+            )
+        print("Trainable percentage: {:.4f}%".format(100.0 * trainable_parameters / total_parameters))
+        print("Frozen percentage: {:.4f}%".format(100.0 * (total_parameters - trainable_parameters) / total_parameters))
+
     if args.checkpoint is not None:
         checkpoint = load_checkpoint_file(args.checkpoint)
         from collections import OrderedDict
@@ -736,6 +845,45 @@ def main_worker(gpu, args):
             print("Hierarchy: H24 -> H48 -> H96")
             print("Teacher is fully frozen and training-only")
 
+    if latent_config.get("enabled", False) and not args.eval_only:
+        teacher_args = copy.copy(args)
+        teacher_args.in_channels = 4
+        teacher_args.specialist = {"enabled": False}
+        teacher_args.t1c_recon_refine = {"enabled": False}
+        teacher_args.latent_t1c_completion = {"enabled": False}
+        teacher = build_model(
+            teacher_args,
+            use_checkpoint=False,
+            feature_compensation=False,
+            multi_scale_compensation=False,
+            cross_scale_compensation=False,
+            b6=False,
+        )
+        load_model_weights(
+            teacher_checkpoint, teacher, fold=args.fold, role="latent feature teacher"
+        )
+        teacher.requires_grad_(False)
+        teacher.eval()
+        teacher.cuda(args.gpu)
+        print("Frozen full-modality teacher parameters:", sum(p.numel() for p in teacher.parameters()))
+        if latent_config.get("architecture") == "hierarchical_uncertainty_region":
+            if residual_teacher_config is not None:
+                print("Teacher type: B1 T1c contribution residual teacher")
+                print("Teacher checkpoint:", teacher_checkpoint)
+                print("Teacher full condition: [T1n,T1c,T2w,T2f]")
+                print("Teacher missing condition: [T1n,0,T2w,T2f]")
+                print("Teacher latent target: F_full - F_noT1c")
+                print("Teacher checkpoint metadata limitation: fold/training masks are not embedded")
+                print("Teacher frozen parameters:", sum(p.numel() for p in teacher.parameters()))
+                print("Teacher gradients: disabled")
+            else:
+                teacher_config = latent_config["t1c_teacher"]
+                print("T1c teacher branch type:", teacher_config["type"])
+                print("T1c teacher initialization:", teacher_config["initialization"])
+                print("T1c teacher adapter parameters: 0")
+                print("T1c teacher adapter trainable parameters: 0")
+                print("T1c teacher backbone status: frozen")
+
     if cross_segmentation_only:
         compensator = model.cross_scale_compensator
         total_parameters = sum(parameter.numel() for parameter in model.parameters())
@@ -783,9 +931,17 @@ def main_worker(gpu, args):
                 or getattr(args, "cross_scale_compensation", {}).get("enabled", False)
                 or getattr(args, "b6", {}).get("enabled", False)
                 or getattr(args, "t1c_recon_refine", {}).get("enabled", False)
+                or getattr(args, "latent_t1c_completion", {}).get("enabled", False)
             ),
         )
-    optimized_parameters = (
+    if latent_config.get("enabled", False):
+        unwrapped_model = model.module if hasattr(model, "module") else model
+        optimized_parameters = [
+            {"params": list(unwrapped_model.latent_mappers.parameters()), "lr": args.optim_lr},
+            {"params": list(unwrapped_model.latent_fusions.parameters()), "lr": args.optim_lr},
+        ]
+    else:
+        optimized_parameters = (
         [parameter for parameter in model.parameters() if parameter.requires_grad]
         if (
             cross_config.get("enabled", False)
@@ -793,7 +949,7 @@ def main_worker(gpu, args):
             or recon_refine_config.get("freeze_pretrained_specialist", False)
         )
         else model.parameters()
-    )
+        )
     if args.optim_name == "adam":
         optimizer = torch.optim.Adam(optimized_parameters, lr=args.optim_lr, weight_decay=args.reg_weight)
     elif args.optim_name == "adamw":
@@ -832,6 +988,21 @@ def main_worker(gpu, args):
         }
         if optimized_ids != expected_ids:
             raise RuntimeError("Frozen-specialist optimizer must contain only trainable branch parameters")
+    if latent_config.get("enabled", False):
+        unwrapped_model = model.module if hasattr(model, "module") else model
+        optimized_ids = {
+            id(parameter) for group in optimizer.param_groups for parameter in group["params"]
+        }
+        expected_ids = {
+            id(parameter)
+            for module in (unwrapped_model.latent_mappers, unwrapped_model.latent_fusions)
+            for parameter in module.parameters()
+            if parameter.requires_grad
+        }
+        if optimized_ids != expected_ids:
+            raise RuntimeError(
+                "Latent optimizer must contain only completion and gated-fusion parameters"
+            )
 
     if args.lrschedule == "warmup_cosine":
         scheduler = LinearWarmupCosineAnnealingLR(
