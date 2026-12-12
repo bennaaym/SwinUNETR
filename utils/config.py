@@ -28,6 +28,17 @@ T1C_SPECIALIST_HIERARCHICAL = "not1c_specialist_hierarchical_t1c_completion"
 T1C_SPECIALIST_HIERARCHICAL_CALIBRATED = (
     "not1c_specialist_hierarchical_t1c_completion_calibrated"
 )
+C4_EXPERIMENT = "c4_proto_supcon_hardmining"
+C4_CROP_EXPERIMENT = "c4_tumor_aware_crops"
+C4_CROP_CONTROL = "c4_tumor_aware_crops_seg_only"
+C4_CROP_BALANCED = "c4_tumor_aware_crops_balanced"
+C4_CORRECTED = "c4_tumor_aware_crops_balanced_corrected"
+C4_CORRECTED_CONTROL = "c4_tumor_aware_crops_seg_only_corrected"
+C4_MATCHED_CORRECTED_EXPERIMENTS = (C4_CORRECTED, C4_CORRECTED_CONTROL)
+C4_REVISED_CROP_EXPERIMENTS = (
+    C4_CROP_EXPERIMENT, C4_CROP_CONTROL, C4_CROP_BALANCED, *C4_MATCHED_CORRECTED_EXPERIMENTS,
+)
+CROP_TISSUES = ("et", "non_enhancing_core", "edema", "background")
 SPECIALIST_EXPERIMENTS = {
     T1C_MISSING_SPECIALIST,
     "t1n_missing_3ch_specialist",
@@ -44,6 +55,12 @@ SPECIALIST_EXPERIMENTS = {
     T1C_SPECIALIST_LATENT_FUSION,
     T1C_SPECIALIST_HIERARCHICAL,
     T1C_SPECIALIST_HIERARCHICAL_CALIBRATED,
+    C4_EXPERIMENT,
+    C4_CROP_EXPERIMENT,
+    C4_CROP_CONTROL,
+    C4_CROP_BALANCED,
+    C4_CORRECTED,
+    C4_CORRECTED_CONTROL,
 }
 SPECIALIST_EPOCH_279_CHECKPOINT = "./runs/t1c_missing_3ch_specialist/fold_2/best_et_tc.pt"
 EXPECTED_B1_MASKS = {
@@ -167,7 +184,41 @@ _SPECIALIST_KEYS = {
     "lesion_presence",
     "presence_loss_weight",
 }
-_CROP_SAMPLING_KEYS = {"enabled", "et_ratio", "tc_non_et_ratio", "background_ratio"}
+_CROP_SAMPLING_KEYS = {
+    "enabled", "et_ratio", "tc_non_et_ratio", "background_ratio",
+    "strategy", "probabilities", "fallback",
+}
+CROP_DIAGNOSTIC_DEFAULTS = {
+    "enabled": False,
+    "warn_empty_fraction": .10,
+    "warn_low_tumor_fraction": .30,
+    "warn_min_et_fraction": .10,
+    "warn_min_core_fraction": .10,
+    "warn_min_supcon_fraction": .50,
+    "warn_center_deviation": .15,
+    "low_tumor_wt_voxels": 100,
+    "save_examples": True,
+    "max_examples_per_category": 3,
+    "plot_every_epochs": 1,
+}
+
+
+def _validate_crop_diagnostics(config):
+    diagnostics = config.get("diagnostics", {})
+    if not isinstance(diagnostics, dict) or set(diagnostics) - {"crop_sampling"}:
+        raise ValueError("diagnostics must be a mapping with optional crop_sampling")
+    crop = diagnostics.get("crop_sampling", {})
+    if not isinstance(crop, dict) or set(crop) - set(CROP_DIAGNOSTIC_DEFAULTS):
+        raise ValueError("Unknown or invalid diagnostics.crop_sampling settings")
+    for key, value in crop.items():
+        if key.startswith("warn_"):
+            valid = type(value) in (float, int) and 0 <= value <= 1
+        elif key in ("enabled", "save_examples"):
+            valid = type(value) is bool
+        else:
+            valid = type(value) is int and value >= (1 if key == "plot_every_epochs" else 0)
+        if not valid:
+            raise ValueError(f"Invalid diagnostics.crop_sampling.{key}")
 _T1C_RECON_REFINE_KEYS = {
     "enabled",
     "enable_t1c_reconstruction",
@@ -199,6 +250,10 @@ _RESIDUAL_TEACHER_KEYS = {
     "enabled", "type", "checkpoint", "full_condition", "missing_condition", "latent_target"
 }
 _SPECIALIST_UNFREEZE_KEYS = {"enabled", "start_epoch", "modules", "lr"}
+_CONTRASTIVE_KEYS = {
+    "enabled", "feature_level", "embedding_dim", "separate_projection_heads",
+    "prototypes", "supcon", "mining", "loss", "diagnostics", "visualization",
+}
 _B5_SCALES = {
     "scale_24": {"enabled": True, "channels": 96, "weight": 0.40},
     "scale_48": {"enabled": True, "channels": 48, "weight": 0.26},
@@ -386,7 +441,12 @@ def validate_experiment_config(config):
     specialist_finetune = experiment_name in {
         T1C_SPECIALIST_ETTC_SAMPLING,
         T1C_SPECIALIST_ETTC_SAMPLING_PRESENCE,
+        C4_EXPERIMENT,
+        *C4_REVISED_CROP_EXPERIMENTS,
     }
+    c4_experiment = experiment_name in (C4_EXPERIMENT, C4_CROP_EXPERIMENT, C4_CROP_BALANCED, C4_CORRECTED)
+    revised_crop_experiment = experiment_name in C4_REVISED_CROP_EXPERIMENTS
+    _validate_crop_diagnostics(config)
     recon_refine_experiment = experiment_name in {
         T1C_SPECIALIST_RECON_REFINE,
         T1C_SPECIALIST_RECON_ONLY,
@@ -408,6 +468,79 @@ def validate_experiment_config(config):
         experiment_name == T1C_SPECIALIST_HIERARCHICAL_CALIBRATED
     )
     warm_start_specialist = specialist_finetune or recon_refine_experiment or latent_experiment
+    contrastive = config.get("contrastive", {})
+    if not isinstance(contrastive, dict):
+        raise ValueError("contrastive must be a mapping")
+    unknown = set(contrastive) - _CONTRASTIVE_KEYS - {"image_support"}
+    if unknown:
+        raise ValueError(f"Unknown key(s) in contrastive: {', '.join(sorted(unknown))}")
+    c4_enabled = contrastive.get("enabled", False)
+    if not isinstance(c4_enabled, bool) or c4_enabled != c4_experiment:
+        raise ValueError("contrastive.enabled must be true exactly for the C4 experiment")
+    if c4_enabled:
+        corrected = experiment_name == C4_CORRECTED
+        if contrastive.get("image_support") != ("pre_intensity_bbox" if corrected else None):
+            raise ValueError("pre_intensity_bbox image support is required for corrected balanced C4 only")
+        if str(contrastive.get("feature_level")) != "48":
+            raise ValueError("contrastive.feature_level must be '48'")
+        if contrastive.get("separate_projection_heads") is not True:
+            raise ValueError("C4 requires separate projection heads")
+        if isinstance(contrastive.get("embedding_dim"), bool) or not isinstance(contrastive.get("embedding_dim"), int) or contrastive["embedding_dim"] < 1:
+            raise ValueError("contrastive.embedding_dim must be a positive integer")
+        required_nested = {
+            "prototypes": {"enabled", "classes", "prototypes_per_class", "normalize", "occupancy_regularization", "temperature"},
+            "supcon": {"enabled", "temperature", "prototype_aware_positives", "class_balanced_anchors"},
+            "mining": {"enabled", "samples_per_crop", "random_fraction", "hard_fraction",
+                       "exclude_ambiguous_boundaries", "et_core_hard_fraction"},
+            "loss": {"prototype_weight", "supcon_weight", "diversity_weight", "auxiliary_warmup_epochs"},
+            "diagnostics": {"gradient_interval", "gradient_cosine"},
+            "visualization": {"interval", "max_embeddings", "fixed_seed"},
+        }
+        for section, allowed in required_nested.items():
+            values = contrastive.get(section, {})
+            if not isinstance(values, dict):
+                raise ValueError(f"contrastive.{section} must be a mapping")
+            extra = set(values) - allowed
+            if extra:
+                raise ValueError(f"Unknown key(s) in contrastive.{section}: {', '.join(sorted(extra))}")
+        prototypes = contrastive.get("prototypes", {})
+        if prototypes.get("enabled") is not True or prototypes.get("normalize") is not True:
+            raise ValueError("C4 prototypes must be enabled and normalized")
+        occupancy = prototypes.get("occupancy_regularization", False)
+        if type(occupancy) is not bool or corrected and occupancy:
+            raise ValueError("Set occupancy_regularization: false; C4 has no occupancy penalty")
+        if prototypes.get("classes") != 4 or isinstance(prototypes.get("prototypes_per_class"), bool) or not isinstance(prototypes.get("prototypes_per_class"), int) or prototypes.get("prototypes_per_class", 0) < 1:
+            raise ValueError("C4 requires four classes and at least one prototype per class")
+        supcon = contrastive.get("supcon", {})
+        if supcon.get("enabled") is not True:
+            raise ValueError("C4 SupCon must be enabled")
+        for field, value in (("prototypes.temperature", prototypes.get("temperature")), ("supcon.temperature", supcon.get("temperature"))):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise ValueError(f"contrastive.{field} must be positive")
+        mining = contrastive.get("mining", {})
+        balanced = supcon.get("class_balanced_anchors", False)
+        focus = mining.get("et_core_hard_fraction", 0.0)
+        if type(balanced) is not bool or type(focus) not in (int, float) or not 0 <= focus <= 1:
+            raise ValueError("Invalid SupCon class balancing or ET/core mining fraction")
+        if experiment_name in (C4_CROP_BALANCED, C4_CORRECTED):
+            if not balanced or focus <= 0:
+                raise ValueError("The balanced experiment requires both class balancing and ET/core mining")
+        elif balanced or focus:
+            raise ValueError("Class balancing and ET/core mining require the separate balanced experiment")
+        if mining.get("enabled") is not True or isinstance(mining.get("samples_per_crop"), bool) or not isinstance(mining.get("samples_per_crop"), int) or mining.get("samples_per_crop", 0) < 1:
+            raise ValueError("C4 mining must be enabled with a positive samples_per_crop")
+        if not math.isclose(float(mining.get("random_fraction", -1)) + float(mining.get("hard_fraction", -1)), 1.0, abs_tol=1e-8):
+            raise ValueError("C4 mining fractions must sum to 1")
+        if any(isinstance(mining.get(key), bool) or not isinstance(mining.get(key), (int, float)) or mining.get(key) < 0 for key in ("random_fraction", "hard_fraction")):
+            raise ValueError("C4 mining fractions must be non-negative numbers")
+        losses = contrastive.get("loss", {})
+        for key in ("prototype_weight", "supcon_weight", "diversity_weight"):
+            value = losses.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError(f"contrastive.loss.{key} must be non-negative")
+        warmup = losses.get("auxiliary_warmup_epochs")
+        if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+            raise ValueError("contrastive.loss.auxiliary_warmup_epochs must be a non-negative integer")
     latent_completion = config.get("latent_t1c_completion", {})
     if not isinstance(latent_completion, dict):
         raise ValueError("latent_t1c_completion must be a mapping")
@@ -729,7 +862,27 @@ def validate_experiment_config(config):
     crop_sampling_enabled = crop_sampling.get("enabled", False)
     if not isinstance(crop_sampling_enabled, bool):
         raise ValueError("crop_sampling.enabled must be true or false")
-    if crop_sampling_enabled:
+    crop_strategy = crop_sampling.get("strategy", "legacy")
+    if crop_strategy not in ("legacy", "tumor_aware"):
+        raise ValueError("crop_sampling.strategy must be legacy or tumor_aware")
+    if crop_sampling_enabled and crop_strategy == "tumor_aware":
+        if not revised_crop_experiment:
+            raise ValueError("Four-category sampling requires a revised C4 experiment")
+        probabilities = crop_sampling.get("probabilities")
+        if (not isinstance(probabilities, dict) or set(probabilities) != set(CROP_TISSUES)
+                or any(type(p) not in (int, float) or not 0 <= p <= 1 for p in probabilities.values())
+                or not math.isclose(sum(probabilities.values()), 1, abs_tol=1e-8)):
+            raise ValueError("crop_sampling.probabilities must specify all four tissues and sum to 1")
+        fallback = crop_sampling.get("fallback", {})
+        if not isinstance(fallback, dict) or set(fallback) - set(CROP_TISSUES[:-1]):
+            raise ValueError("crop_sampling.fallback must map tumor categories to fallback lists")
+        for tissue, order in fallback.items():
+            if (not isinstance(order, list) or not order or order[-1] != "background"
+                    or any(item not in CROP_TISSUES or item == tissue for item in order)
+                    or len(order) != len(CROP_TISSUES) - 1
+                    or set(order) != set(CROP_TISSUES) - {tissue}):
+                raise ValueError(f"Invalid fallback for {tissue}; list both alternate tumor tissues then background")
+    elif crop_sampling_enabled:
         ratios = []
         for key in ("et_ratio", "tc_non_et_ratio", "background_ratio"):
             value = crop_sampling.get(key)
@@ -1157,15 +1310,24 @@ def validate_experiment_config(config):
         if sampling:
             raise ValueError("3-channel specialist must use the standard random crop, not tumor-aware sampling")
         if specialist_finetune:
-            if not crop_sampling_enabled or crop_sampling != {
-                "enabled": True,
-                "et_ratio": 0.50,
-                "tc_non_et_ratio": 0.30,
-                "background_ratio": 0.20,
-            }:
-                raise ValueError("Specialist fine-tuning requires exact ET/TC/background ratios 0.50/0.30/0.20")
-            if specialist.get("ettc_aware_sampling") is not True:
-                raise ValueError("Specialist fine-tuning requires ettc_aware_sampling: true")
+            if revised_crop_experiment:
+                if specialist.get("ettc_aware_sampling", False) != crop_sampling_enabled:
+                    raise ValueError("specialist.ettc_aware_sampling must match crop_sampling.enabled")
+            elif c4_experiment:
+                if crop_sampling_enabled:
+                    raise ValueError("C4 preserves the specialist's standard crop pipeline")
+                if specialist.get("ettc_aware_sampling", False) or specialist.get("lesion_presence", False):
+                    raise ValueError("C4 does not enable S1/S2 sampling or presence branches")
+            else:
+                if not crop_sampling_enabled or crop_sampling != {
+                    "enabled": True,
+                    "et_ratio": 0.50,
+                    "tc_non_et_ratio": 0.30,
+                    "background_ratio": 0.20,
+                }:
+                    raise ValueError("Specialist fine-tuning requires exact ET/TC/background ratios 0.50/0.30/0.20")
+                if specialist.get("ettc_aware_sampling") is not True:
+                    raise ValueError("Specialist fine-tuning requires ettc_aware_sampling: true")
             if not finetune_enabled:
                 raise ValueError("Specialist ET/TC experiments require fine-tuning")
             required_finetune = {
@@ -1384,9 +1546,11 @@ def config_to_argparse_defaults(config):
         "b6",
         "t1c_recon_refine",
         "debug",
+        "diagnostics",
         "latent_t1c_completion",
         "specialist_unfreeze",
         "oracle_evaluation",
+        "contrastive",
         "eval_only",
     }
     unknown_sections = set(config) - allowed_sections
@@ -1460,6 +1624,10 @@ def config_to_argparse_defaults(config):
         }
     if "crop_sampling" in config:
         defaults["crop_sampling"] = {"enabled": False, **config["crop_sampling"]}
+    if "diagnostics" in config:
+        defaults["diagnostics"] = {
+            "crop_sampling": {**CROP_DIAGNOSTIC_DEFAULTS, **config["diagnostics"].get("crop_sampling", {})}
+        }
     if "lesion_presence" in config.get("specialist", {}):
         presence_enabled = bool(config["specialist"]["lesion_presence"])
         defaults["lesion_presence"] = {"enabled": presence_enabled}
@@ -1501,6 +1669,8 @@ def config_to_argparse_defaults(config):
     defaults["selection_metric"] = checkpoint.get("selection_metric", "mean_dice")
     defaults["selection_mode"] = checkpoint.get("selection_mode", "max")
     defaults["finetune"] = {"enabled": False, **config.get("finetune", {})}
+    if "contrastive" in config:
+        defaults["contrastive"] = {"enabled": False, **config["contrastive"]}
     defaults["knowledge_distillation"] = {
         "enabled": False,
         "apply_only_when_missing": "t1c",
@@ -1605,7 +1775,10 @@ def log_experiment_config(args):
         print("ROI: {}x{}x{}".format(args.roi_x, args.roi_y, args.roi_z))
         print("Segmentation loss: Dice")
     crop_sampling = getattr(args, "crop_sampling", {})
-    if crop_sampling.get("enabled", False):
+    if crop_sampling.get("enabled", False) and crop_sampling.get("strategy") == "tumor_aware":
+        print("Training crop strategy: four-category raw-label centers")
+        print("Requested crop-center probabilities:", crop_sampling["probabilities"])
+    elif crop_sampling.get("enabled", False):
         print("Training crop strategy: ET/TC-aware raw-label centers")
         print(
             "ET/TC-non-ET/background ratios: {:.2f}/{:.2f}/{:.2f}".format(

@@ -7,3 +7,4 @@ protobuf==3.20.3
 numpy==1.26.4
 pytorch-ignite==0.4.12
 PyYAML==6.0.2
+matplotlib==3.9.4

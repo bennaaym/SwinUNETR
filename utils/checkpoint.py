@@ -69,6 +69,34 @@ def save_training_checkpoint(model, optimizer, scheduler, scaler, epoch, best_me
     print("  completed epoch:", epoch)
 
 
+def export_inference_only_specialist(model, path, epoch=None, best_metric=None, fold=None):
+    """Export only stock specialist parameters from a C4 model.
+
+    The resulting ``state_dict`` is directly loadable by the original
+    three-channel SwinUNETR inference configuration.
+    """
+    auxiliary_prefixes = ("prototype_head.", "supcon_head.", "prototype_loss.")
+    state = _model_state_dict(model, hasattr(model, "module"))
+    inference_state = OrderedDict(
+        (key, value.detach().cpu())
+        for key, value in state.items()
+        if not key.startswith(auxiliary_prefixes)
+    )
+    if len(inference_state) == len(state):
+        raise ValueError("model contains no C4 auxiliary state to export")
+    checkpoint = {
+        "checkpoint_version": 1,
+        "state_dict": inference_state,
+        "epoch": epoch,
+        "best_acc": best_metric,
+        "fold": fold,
+        "inference_only": True,
+        "source_experiment": "c4_proto_supcon_hardmining",
+    }
+    atomic_save_checkpoint(checkpoint, path)
+    return path
+
+
 def load_checkpoint_file(path):
     """Load a trusted local checkpoint across PyTorch weights_only defaults."""
     # Resume files contain Python and NumPy RNG objects and are trusted local files.

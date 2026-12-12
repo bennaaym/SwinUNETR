@@ -42,6 +42,7 @@ from utils.checkpoint import (
 )
 from utils.data_utils import get_loader
 from utils.config import (
+    C4_REVISED_CROP_EXPERIMENTS,
     config_to_argparse_defaults,
     load_experiment_config,
     log_experiment_config,
@@ -219,6 +220,13 @@ def main():
         args.t1c_recon_refine = recon_refine
     args.amp = not args.noamp
     args.logdir = "./runs/" + args.logdir
+    if (getattr(args, "diagnostics", {}).get("crop_sampling", {}).get("enabled")
+            and not args.eval_only and (args.distributed or args.batch_size != 1)):
+        parser.error("Crop diagnostics require single-process training with batch_size=1")
+    revised_crop_run = getattr(args, "experiment_name", None) in C4_REVISED_CROP_EXPERIMENTS
+    if revised_crop_run and not args.eval_only and args.resume is None:
+        if os.path.isdir(args.logdir) and os.listdir(args.logdir):
+            parser.error("Revised C4 output already exists. Use --resume or choose a new --logdir.")
     finetune = getattr(args, "finetune", {"enabled": False})
     if args.resume is not None and (args.checkpoint is not None or args.resume_ckpt):
         parser.error("--resume cannot be combined with --checkpoint or --resume_ckpt")
@@ -932,6 +940,7 @@ def main_worker(gpu, args):
                 or getattr(args, "b6", {}).get("enabled", False)
                 or getattr(args, "t1c_recon_refine", {}).get("enabled", False)
                 or getattr(args, "latent_t1c_completion", {}).get("enabled", False)
+                or getattr(args, "contrastive", {}).get("enabled", False)
             ),
         )
     if latent_config.get("enabled", False):
@@ -1028,6 +1037,9 @@ def main_worker(gpu, args):
         start_epoch = resume_state["start_epoch"]
         resumed_best_acc = resume_state["best_metric"]
         resumed_best_epoch = resume_state["best_epoch"]
+    elif getattr(args, "experiment_name", None) in C4_REVISED_CROP_EXPERIMENTS:
+        # Match the initial data-order RNG in both arms after model construction.
+        torch.manual_seed(process_seed)
 
     semantic_classes = ["Dice_Val_TC", "Dice_Val_WT", "Dice_Val_ET"]
 

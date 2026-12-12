@@ -19,6 +19,8 @@ import torch
 
 from monai import data, transforms
 from monai.transforms import MapTransform, Randomizable
+from utils.config import C4_MATCHED_CORRECTED_EXPERIMENTS, CROP_TISSUES
+from utils.c4_support import C4ImageSupportd, SUPPORT_KEY
 
 
 _SOURCE_MODALITIES = ("t1n", "t1c", "t2w", "t2f")
@@ -28,6 +30,8 @@ class RandETTCAwareCropd(Randomizable, MapTransform):
     """Crop around a raw-label ET, TC-non-ET, or background voxel."""
 
     categories = ("et", "tc_non_et", "background")
+    raw_ids = {"et": 3, "tc_non_et": 1}
+    fallback = {"et": ("tc_non_et", "background"), "tc_non_et": ("et", "background")}
 
     def __init__(self, keys, label_key, spatial_size, ratios):
         MapTransform.__init__(self, keys)
@@ -50,12 +54,7 @@ class RandETTCAwareCropd(Randomizable, MapTransform):
     def _choose_category(self, masks):
         requested_index = int(self.R.choice(len(self.categories), p=self.ratios))
         requested = self.categories[requested_index]
-        if requested == "et":
-            fallback_order = ("et", "tc_non_et", "background")
-        elif requested == "tc_non_et":
-            fallback_order = ("tc_non_et", "et", "background")
-        else:
-            fallback_order = ("background",)
+        fallback_order = (requested, *self.fallback.get(requested, ()))
         for actual in fallback_order:
             if np.any(masks[actual]):
                 transition = "none" if actual == requested else f"{requested}_to_{actual}"
@@ -68,21 +67,13 @@ class RandETTCAwareCropd(Randomizable, MapTransform):
         result = dict(data)
         raw = self._raw_label(result[self.label_key])
         raw_array = raw.detach().cpu().numpy() if isinstance(raw, torch.Tensor) else np.asarray(raw)
-        masks = {
-            "et": raw_array == 3,
-            "tc_non_et": raw_array == 1,
-            "background": ~np.isin(raw_array, (1, 2, 3)),
-        }
+        masks = {tissue: raw_array == label for tissue, label in self.raw_ids.items()}
+        masks["background"] = ~np.isin(raw_array, (1, 2, 3))
         requested, category, fallback_transition = self._choose_category(masks)
         candidates = np.argwhere(masks[category])
         center = candidates[int(self.R.randint(len(candidates)))]
         center_label = int(raw_array[tuple(center)])
-        foreground = masks["et"] | masks["tc_non_et"] | (raw_array == 2)
-        center_is_valid = {
-            "et": center_label == 3,
-            "tc_non_et": center_label == 1,
-            "background": not bool(foreground[tuple(center)]),
-        }[category]
+        center_is_valid = bool(masks[category][tuple(center)])
         if not center_is_valid:
             raise RuntimeError(
                 f"Selected {category} crop center failed its raw-label sanity check: "
@@ -110,7 +101,27 @@ class RandETTCAwareCropd(Randomizable, MapTransform):
         result["crop_fallback_transition"] = fallback_transition
         result["crop_center_raw_label"] = center_label
         result["crop_center_sanity_ok"] = True
+        # Coordinates refer to the unaugmented, foreground-cropped volume and ROI.
+        result["crop_selected_voxel"] = np.asarray(center, dtype=np.int64)
+        result["crop_selected_voxel_in_roi"] = np.asarray(center - starts, dtype=np.int64)
         return result
+
+
+class RandTumorAwareCropd(RandETTCAwareCropd):
+    """Four-category extension of the legacy raw-label center sampler."""
+
+    categories = CROP_TISSUES
+    raw_ids = {"et": 3, "non_enhancing_core": 1, "edema": 2}
+    fallback = {
+        "et": ("non_enhancing_core", "edema", "background"),
+        "non_enhancing_core": ("et", "edema", "background"),
+        "edema": ("non_enhancing_core", "et", "background"),
+        "background": ("edema", "non_enhancing_core", "et"),
+    }
+
+    def __init__(self, keys, label_key, spatial_size, ratios, fallback=None):
+        super().__init__(keys, label_key, spatial_size, ratios)
+        self.fallback = {**type(self).fallback, **(fallback or {})}
 
 
 def select_input_modalities(files, modalities, expose_t1c_target=False):
@@ -369,6 +380,10 @@ def get_loader(args):
     image_keys = ["image", "t1c_target"] if reconstruction_enabled else ["image"]
     load_keys = [*image_keys, "label"]
     spatial_keys = [*image_keys, "label"]
+    corrected_support = getattr(args, "contrastive", {}).get("image_support") == "pre_intensity_bbox"
+    support_transforms = [C4ImageSupportd()] if corrected_support else []
+    if corrected_support:
+        spatial_keys.append(SUPPORT_KEY)
     target_channel_transform = (
         [transforms.EnsureChannelFirstd(keys="t1c_target", channel_dim="no_channel")]
         if reconstruction_enabled
@@ -377,28 +392,33 @@ def get_loader(args):
     crop_sampling = getattr(args, "crop_sampling", {"enabled": False})
     if crop_sampling.get("enabled", False):
         roi = [args.roi_x, args.roi_y, args.roi_z]
+        sampler_options = dict(keys=spatial_keys, label_key="label", spatial_size=roi)
+        if crop_sampling.get("strategy") == "tumor_aware":
+            sampler = RandTumorAwareCropd(
+                **sampler_options, ratios=crop_sampling["probabilities"],
+                fallback=crop_sampling.get("fallback"),
+            )
+        else:
+            sampler = RandETTCAwareCropd(**sampler_options, ratios={
+                "et": crop_sampling["et_ratio"],
+                "tc_non_et": crop_sampling["tc_non_et_ratio"],
+                "background": crop_sampling["background_ratio"],
+            })
         training_prefix = [
             transforms.LoadImaged(keys=load_keys),
+            *support_transforms,
             transforms.EnsureChannelFirstd(keys="label", channel_dim="no_channel"),
             *target_channel_transform,
             transforms.CropForegroundd(
                 keys=spatial_keys, source_key="image", k_divisible=roi, allow_smaller=True
             ),
-            RandETTCAwareCropd(
-                keys=spatial_keys,
-                label_key="label",
-                spatial_size=roi,
-                ratios={
-                    "et": crop_sampling["et_ratio"],
-                    "tc_non_et": crop_sampling["tc_non_et_ratio"],
-                    "background": crop_sampling["background_ratio"],
-                },
-            ),
+            sampler,
             label_transform,
         ]
     else:
         training_prefix = [
             transforms.LoadImaged(keys=load_keys),
+            *support_transforms,
             *target_channel_transform,
             label_transform,
             *_training_crop_transforms(args, spatial_keys=spatial_keys),
@@ -412,7 +432,7 @@ def get_loader(args):
             transforms.NormalizeIntensityd(keys=image_keys, nonzero=True, channel_wise=True),
             transforms.RandScaleIntensityd(keys=image_keys, factors=0.1, prob=1.0),
             transforms.RandShiftIntensityd(keys=image_keys, offsets=0.1, prob=1.0),
-            transforms.ToTensord(keys=load_keys),
+            transforms.ToTensord(keys=spatial_keys),
         ]
     )
     val_transform = transforms.Compose(
@@ -447,6 +467,7 @@ def get_loader(args):
         train_ds = data.Dataset(data=train_files, transform=train_transform)
 
         train_sampler = Sampler(train_ds) if args.distributed else None
+        matched = getattr(args, "experiment_name", None) in C4_MATCHED_CORRECTED_EXPERIMENTS
         train_loader = data.DataLoader(
             train_ds,
             batch_size=args.batch_size,
@@ -454,6 +475,7 @@ def get_loader(args):
             num_workers=args.workers,
             sampler=train_sampler,
             pin_memory=True,
+            **({"generator": torch.Generator().manual_seed(args.seed)} if matched else {}),
         )
         val_ds = data.Dataset(data=validation_files, transform=val_transform)
         val_sampler = Sampler(val_ds, shuffle=False) if args.distributed else None

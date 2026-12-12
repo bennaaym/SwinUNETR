@@ -9,6 +9,7 @@ from monai.networks.blocks import PatchEmbed, UnetrUpBlock
 from monai.networks.blocks.dynunet_block import UnetOutBlock, UnetResBlock
 from monai.networks.nets import SwinUNETR
 from monai.networks.nets.swin_unetr import BasicLayer
+from c4 import MultiPrototypeLoss, OnlineHardMiner, ProjectionHead3d, SampledSupConLoss
 
 
 SWINUNETR = "swinunetr"
@@ -19,6 +20,8 @@ SWINUNETR_B3 = "swinunetr_b3"
 # passes it directly to decoder5 as the decoder's deepest input.
 DEEPEST_ENCODER_FEATURE_LEVEL = "deepest_encoder"
 DEEPEST_ENCODER_FEATURE_TENSOR = "dec4 (encoder10 output)"
+C4_FEATURE_LEVEL = "48"
+C4_FEATURE_TENSOR = "enc1 (encoder2 output)"
 
 
 def _module_output_channels(module):
@@ -68,6 +71,71 @@ class LesionPresenceSwinUNETR(SwinUNETR):
         if len(captured) != 1:
             raise RuntimeError(f"Expected one deepest encoder feature, captured {len(captured)}")
         return logits, self.presence_head(captured[0])
+
+
+class C4SwinUNETR(SwinUNETR):
+    """Opt-in C4 specialist; ordinary forward remains stock SwinUNETR."""
+
+    allows_missing_compensation_weights = True
+    report_initialized_checkpoint_parameters = True
+    compensation_state_prefixes = ("prototype_head.", "supcon_head.", "prototype_loss.")
+
+    def __init__(self, *args, contrastive, **kwargs):
+        feature_size = int(kwargs.get("feature_size", 48))
+        super().__init__(*args, **kwargs)
+        if str(contrastive.get("feature_level", "48")) != C4_FEATURE_LEVEL:
+            raise ValueError("C4 currently supports contrastive.feature_level='48'")
+        embedding_dim = int(contrastive.get("embedding_dim", 64))
+        self.c4_feature_channels = feature_size
+        self.prototype_head = ProjectionHead3d(feature_size, embedding_dim)
+        self.supcon_head = ProjectionHead3d(feature_size, embedding_dim)
+        prototype_config = contrastive.get("prototypes", {})
+        self.prototype_loss = MultiPrototypeLoss(
+            embedding_dim=embedding_dim,
+            classes=int(prototype_config.get("classes", 4)),
+            prototypes_per_class=int(prototype_config.get("prototypes_per_class", 2)),
+            temperature=float(prototype_config.get("temperature", 0.1)),
+        )
+        supcon_config = contrastive.get("supcon", {})
+        self.supcon_loss = SampledSupConLoss(
+            temperature=float(supcon_config.get("temperature", 0.1)),
+            prototype_aware_positives=bool(
+                supcon_config.get("prototype_aware_positives", True)
+            ),
+            class_balanced_anchors=supcon_config.get("class_balanced_anchors", False),
+        )
+        mining = contrastive.get("mining", {})
+        self.c4_miner = OnlineHardMiner(
+            samples_per_crop=int(mining.get("samples_per_crop", 1024)),
+            random_fraction=float(mining.get("random_fraction", 0.5)),
+            hard_fraction=float(mining.get("hard_fraction", 0.5)),
+            et_core_hard_fraction=mining.get("et_core_hard_fraction", 0.0),
+            fair_random_allocation=contrastive.get("image_support") == "pre_intensity_bbox",
+        )
+
+    def forward(self, x_in, return_c4=False):
+        if not return_c4:
+            return super().forward(x_in)
+        return self.forward_c4(x_in)
+
+    def forward_c4(self, x_in):
+        captured = []
+        handle = self.encoder2.register_forward_hook(
+            lambda _module, _inputs, output: captured.append(output)
+        )
+        try:
+            logits = super().forward(x_in)
+        finally:
+            handle.remove()
+        if len(captured) != 1:
+            raise RuntimeError(f"Expected one encoder2 feature, captured {len(captured)}")
+        feature = captured[0]
+        return {
+            "logits": logits,
+            "feature": feature,
+            "prototype_embedding": self.prototype_head(feature),
+            "supcon_embedding": self.supcon_head(feature),
+        }
 
 
 class T1cReconRefineSwinUNETR(SwinUNETR):
@@ -1301,6 +1369,8 @@ def build_model(
     recon_refine_enabled = recon_refine_config.get("enabled", False)
     latent_config = getattr(args, "latent_t1c_completion", {"enabled": False})
     latent_enabled = latent_config.get("enabled", False)
+    contrastive_config = getattr(args, "contrastive", {"enabled": False})
+    c4_enabled = contrastive_config.get("enabled", False)
     if sum(bool(value) for value in (compensation_enabled, multi_enabled, cross_enabled, b6_enabled)) > 1:
         raise ValueError("B4c, B5, frozen cross-scale compensation, and B6a are mutually exclusive")
     if compensation_enabled:
@@ -1339,6 +1409,13 @@ def build_model(
         ):
             raise ValueError("Latent T1c completion must be the only model extension")
         model_class = LatentT1cFusionSwinUNETR
+    if c4_enabled:
+        if architecture != SWINUNETR or any(
+            (presence_enabled, recon_refine_enabled, latent_enabled, compensation_enabled,
+             multi_enabled, cross_enabled, b6_enabled)
+        ):
+            raise ValueError("C4 requires an otherwise unmodified SwinUNETR specialist")
+        model_class = C4SwinUNETR
     model_kwargs = dict(
         img_size=(args.roi_x, args.roi_y, args.roi_z),
         in_channels=args.in_channels,
@@ -1348,6 +1425,8 @@ def build_model(
     )
     if latent_enabled:
         model_kwargs["latent_config"] = latent_config
+    if c4_enabled:
+        model_kwargs["contrastive"] = contrastive_config
     if architecture == SWINUNETR_B3:
         model_kwargs["b3"] = getattr(args, "b3", None)
     if compensation_enabled:

@@ -1,0 +1,97 @@
+experiment:
+  name: c4_tumor_aware_crops_seg_only
+  fold: 2
+  seed: 12345
+
+data:
+  dataset: brats2024
+  data_dir: /net/cremi/abennabi/espaces/travail/trdp/SwinUNETR/data
+  json_list: ./jsons/brats2024_folds.json
+
+output:
+  logdir: c4_tumor_aware_crops_seg_only/fold_2
+
+specialist:
+  enabled: true
+  input_modalities: [t1n, t2w, t2f]
+  excluded_modality: t1c
+  initialize_from_scratch: false
+  ettc_aware_sampling: true
+  lesion_presence: false
+
+crop_sampling:
+  enabled: true
+  strategy: tumor_aware
+  probabilities:
+    et: 0.40
+    non_enhancing_core: 0.30
+    edema: 0.20
+    background: 0.10
+  fallback:
+    et: [non_enhancing_core, edema, background]
+    non_enhancing_core: [et, edema, background]
+    edema: [non_enhancing_core, et, background]
+
+diagnostics:
+  crop_sampling:
+    enabled: true
+    warn_empty_fraction: 0.10
+    warn_low_tumor_fraction: 0.30
+    warn_min_et_fraction: 0.10
+    warn_min_core_fraction: 0.10
+    warn_min_supcon_fraction: 0.50
+    warn_center_deviation: 0.15
+    low_tumor_wt_voxels: 100
+    save_examples: true
+    max_examples_per_category: 3
+    plot_every_epochs: 1
+
+finetune:
+  enabled: true
+  checkpoint: ./runs/t1c_missing_3ch_specialist/fold_2/best_et_tc.pt
+  required_epoch: 279
+  restore_optimizer: false
+  restore_scheduler: false
+  restore_epoch: false
+  train_all_parameters: true
+  freeze_backbone: false
+  freeze_decoder: false
+  freeze_head: false
+
+model:
+  architecture: swinunetr
+  in_channels: 3
+  out_channels: 3
+  feature_size: 48
+  roi_x: 96
+  roi_y: 96
+  roi_z: 96
+  use_checkpoint: true
+
+training:
+  max_epochs: 100
+  batch_size: 1
+  workers: 8
+  optim_name: adamw
+  optim_lr: 0.00002
+  reg_weight: 0.00001
+  lrschedule: warmup_cosine
+  warmup_epochs: 5
+  squared_dice: true
+
+missing_modality:
+  enabled: false
+
+contrastive:
+  enabled: false
+
+validation:
+  val_every: 5
+  sw_batch_size: 4
+  infer_overlap: 0.5
+
+checkpoint:
+  save_checkpoint: true
+  save_last: true
+  selection_condition: all
+  selection_metric: et_tc_mean

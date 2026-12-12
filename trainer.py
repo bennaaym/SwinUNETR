@@ -13,6 +13,8 @@ import json
 import os
 import shutil
 import time
+import traceback
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -26,11 +28,24 @@ from models import (
     forward_with_high_resolution_features,
     supports_modality_mask,
 )
-from utils.checkpoint import load_checkpoint_file, save_training_checkpoint
+from c4 import auxiliary_warmup, exclusive_tissue_labels, gather_spatial
+from utils.checkpoint import (
+    export_inference_only_specialist,
+    load_checkpoint_file,
+    save_training_checkpoint,
+)
 from utils.modality import apply_fixed_modality_mask, apply_random_modality_mask
 from utils.utils import AverageMeter, distributed_all_gather
+from utils.c4_visualization import export_embedding_snapshot, export_loss_one_crop, record_c4_epoch
+from utils.crop_diagnostics import CropDiagnostics
+from utils.c4_support import SUPPORT_KEY, feature_support
+from utils.config import C4_MATCHED_CORRECTED_EXPERIMENTS
+from utils.c4_aux_diagnostics import (
+    crop_aux_metrics, empty_gradient_metrics, feature_gradient_metrics, prototype_gradient_metrics,
+)
 
 from monai.data import MetaTensor, decollate_batch
+from monai.losses import DiceLoss
 
 
 _REGION_CHANNELS = {"tc": 0, "wt": 1, "et": 2}
@@ -348,13 +363,20 @@ def _relative_group_updates(groups, before, sample_size=4096):
     return updates
 
 
-def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teacher=None):
+def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teacher=None, crop_writer=None):
     model.train()
     if teacher is not None:
         teacher.eval()
     start_time = time.time()
     run_loss = AverageMeter()
     run_seg_loss = AverageMeter()
+    run_train_dice = [AverageMeter() for _ in range(3)]
+    run_prototype_loss = AverageMeter()
+    run_supcon_loss = AverageMeter()
+    run_diversity_loss = AverageMeter()
+    run_weighted_prototype_loss = AverageMeter()
+    run_weighted_supcon_loss = AverageMeter()
+    run_weighted_diversity_loss = AverageMeter()
     run_kd_loss = AverageMeter()
     run_weighted_kd_loss = AverageMeter()
     run_feature_kd_loss = AverageMeter()
@@ -452,6 +474,32 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     recon_refine_enabled = recon_refine_config.get("enabled", False)
     latent_config = getattr(args, "latent_t1c_completion", {"enabled": False})
     latent_enabled = latent_config.get("enabled", False)
+    c4_config = getattr(args, "contrastive", {"enabled": False})
+    c4_enabled = c4_config.get("enabled", False)
+    corrected_support = c4_config.get("image_support") == "pre_intensity_bbox"
+    crop_sampling = getattr(args, "crop_sampling", {})
+    crop_options = getattr(args, "diagnostics", {}).get("crop_sampling", {})
+    crop_diagnostics_logger = None
+    if crop_options.get("enabled", False):
+        if args.distributed or args.batch_size != 1:
+            raise ValueError("Crop diagnostics require single-process training with batch_size=1")
+        crop_diagnostics_logger = CropDiagnostics(
+            args.logdir, crop_options, crop_sampling, epoch, args.val_every, c4_enabled
+        )
+    c4_occupancy = None
+    c4_mined_counts = {index: 0 for index in range(4)}
+    c4_skipped_pairs = 0
+    c4_pair_stats = {"valid_anchors": 0, "valid_positive_pairs": 0}
+    c4_hard_positive = AverageMeter()
+    c4_hard_negative = AverageMeter()
+    c4_similarity_metrics = {
+        name: AverageMeter()
+        for name in ("intra_class_similarity", "inter_class_similarity", "et_core_similarity")
+    }
+    c4_gradient_diagnostics = None
+    effective_prototype_weight = 0.0
+    effective_supcon_weight = 0.0
+    effective_diversity_weight = 0.0
     if latent_enabled:
         unwrapped_model = model.module if hasattr(model, "module") else model
         frozen_module_names = [
@@ -528,7 +576,7 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
     mask_counts = {mask["name"]: 0 for mask in getattr(args, "missing_modality", {}).get("training_masks", [])}
     tumor_sampling = getattr(args, "sampling", {}).get("strategy") == "tumor_aware"
     crop_counts = None
-    ettc_sampling = getattr(args, "crop_sampling", {}).get("enabled", False)
+    ettc_sampling = crop_sampling.get("enabled", False) and crop_sampling.get("strategy") != "tumor_aware"
     ettc_requested_counts = {name: 0 for name in ("et", "tc_non_et", "background")}
     ettc_actual_counts = {name: 0 for name in ("et", "tc_non_et", "background")}
     fallback_transition_counts = {
@@ -541,6 +589,8 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         )
     }
     for idx, batch_data in enumerate(loader):
+        corrected_crop_metrics = None
+        measure_corrected_gradients = False
         if isinstance(batch_data, list):
             data, target = batch_data
         else:
@@ -583,9 +633,9 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         # selection then asks MetaTensor to decollate advanced-index metadata,
         # which can fail. Transforms are complete here and KD does not consume
         # spatial metadata, so unwrap only the KD path; legacy runs are untouched.
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled or latent_enabled) and isinstance(x_full, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled or latent_enabled or c4_enabled) and isinstance(x_full, MetaTensor):
             x_full = x_full.as_tensor()
-        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled or latent_enabled) and isinstance(target, MetaTensor):
+        if (kd_enabled or feature_kd_enabled or compensation_enabled or multi_enabled or cross_enabled or b6_enabled or presence_enabled or recon_refine_enabled or latent_enabled or c4_enabled) and isinstance(target, MetaTensor):
             target = target.as_tensor()
         if (reconstruction_enabled or latent_enabled) and isinstance(t1c_target, MetaTensor):
             t1c_target = t1c_target.as_tensor()
@@ -613,7 +663,11 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             presence_logits = None
             recon_refine_outputs = None
             latent_state = None
-            if latent_enabled:
+            c4_outputs = None
+            if c4_enabled:
+                c4_outputs = model(data, return_c4=True)
+                logits = c4_outputs["logits"]
+            elif latent_enabled:
                 logits, latent_state = model(data, return_latent=True)
             elif recon_refine_enabled:
                 recon_refine_outputs = model(data, return_aux=True)
@@ -688,6 +742,126 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                 segmentation_loss = loss_func(logits, target)
             if not recon_refine_enabled:
                 loss = segmentation_loss
+            prototype_loss = logits.new_zeros(())
+            supcon_loss = logits.new_zeros(())
+            diversity_loss = logits.new_zeros(())
+            weighted_prototype_loss = logits.new_zeros(())
+            weighted_supcon_loss = logits.new_zeros(())
+            weighted_diversity_loss = logits.new_zeros(())
+            effective_prototype_weight = 0.0
+            effective_supcon_weight = 0.0
+            effective_diversity_weight = 0.0
+            if c4_enabled:
+                c4_model = model.module if hasattr(model, "module") else model
+                feature_size = tuple(c4_outputs["feature"].shape[2:])
+                if corrected_support:
+                    image_valid, acquired_fov, observed_signal = feature_support(
+                        batch_data[SUPPORT_KEY], feature_size, data.device
+                    )
+                    # Intersect on the feature lattice after the same nearest mapping.
+                    voxel_valid = None
+                else:
+                    voxel_valid = data.detach().abs().sum(dim=1, keepdim=True) > 0
+                tissue_labels, tissue_valid = exclusive_tissue_labels(
+                    target,
+                    output_size=feature_size,
+                    valid_mask=voxel_valid,
+                    exclude_ambiguous_boundaries=c4_config.get("mining", {}).get(
+                        "exclude_ambiguous_boundaries", True
+                    ),
+                )
+                if corrected_support:
+                    tissue_valid &= image_valid
+                resized_logits = F.interpolate(
+                    logits.detach(), size=feature_size, mode="trilinear", align_corners=False
+                )
+                mining_result = c4_model.c4_miner(
+                    tissue_labels,
+                    tissue_valid,
+                    embeddings=c4_outputs["supcon_embedding"],
+                    segmentation_logits=resized_logits,
+                )
+                mined = mining_result.indices
+                sampled_labels = tissue_labels.reshape(-1).index_select(0, mined)
+                prototype_embeddings = gather_spatial(c4_outputs["prototype_embedding"], mined)
+                supcon_embeddings = gather_spatial(c4_outputs["supcon_embedding"], mined)
+                prototype_loss, diversity_loss, occupancy, assignments = c4_model.prototype_loss(
+                    prototype_embeddings, sampled_labels
+                )
+                supcon_loss, pair_stats = c4_model.supcon_loss(
+                    supcon_embeddings, sampled_labels, assignments,
+                    **({"return_details": True} if corrected_support else {}),
+                )
+                warmup = auxiliary_warmup(
+                    epoch, int(c4_config.get("loss", {}).get("auxiliary_warmup_epochs", 5))
+                )
+                c4_loss_config = c4_config.get("loss", {})
+                effective_prototype_weight = warmup * float(c4_loss_config.get("prototype_weight", 0.05))
+                effective_supcon_weight = warmup * float(c4_loss_config.get("supcon_weight", 0.05))
+                effective_diversity_weight = warmup * float(c4_loss_config.get("diversity_weight", 0.001))
+                weighted_prototype_loss = effective_prototype_weight * prototype_loss
+                weighted_supcon_loss = effective_supcon_weight * supcon_loss
+                weighted_diversity_loss = effective_diversity_weight * diversity_loss
+                loss = loss + weighted_prototype_loss + weighted_supcon_loss + weighted_diversity_loss
+                c4_occupancy = occupancy if c4_occupancy is None else c4_occupancy + occupancy
+                for cls, count in mining_result.class_counts.items():
+                    c4_mined_counts[cls] += count
+                c4_skipped_pairs += mining_result.skipped_pairs
+                for name in ("valid_anchors", "valid_positive_pairs"):
+                    c4_pair_stats[name] += int(pair_stats.get(name, 0))
+                if "hard_positive_similarity" in pair_stats:
+                    c4_hard_positive.update(pair_stats["hard_positive_similarity"])
+                if "hard_negative_similarity" in pair_stats:
+                    c4_hard_negative.update(pair_stats["hard_negative_similarity"])
+                for name, meter in c4_similarity_metrics.items():
+                    if name in pair_stats:
+                        meter.update(pair_stats[name])
+                interval = int(c4_config.get("diagnostics", {}).get("gradient_interval", 0))
+                measure_gradients = interval > 0 and idx % interval == 0
+                if corrected_support:
+                    corrected_crop_metrics = {
+                        **crop_aux_metrics(
+                            image_valid, acquired_fov, observed_signal, tissue_valid, mined,
+                            tissue_labels, mining_result, c4_model.prototype_loss,
+                            prototype_embeddings, occupancy,
+                        ),
+                        **pair_stats["details"],
+                        **empty_gradient_metrics(c4_model.prototype_loss),
+                        "diversity_loss": float(diversity_loss.detach()),
+                        "effective_prototype_weight": effective_prototype_weight,
+                        "effective_supcon_weight": effective_supcon_weight,
+                        "effective_diversity_weight": effective_diversity_weight,
+                    }
+                    measure_corrected_gradients = measure_gradients
+                    if measure_corrected_gradients:
+                        c4_gradient_diagnostics = feature_gradient_metrics(
+                            c4_outputs["feature"],
+                            (segmentation_loss, weighted_prototype_loss, weighted_supcon_loss, weighted_diversity_loss),
+                        )
+                        corrected_crop_metrics.update(c4_gradient_diagnostics)
+                elif measure_gradients:
+                    objectives = {
+                        "segmentation": segmentation_loss,
+                        "prototype": prototype_loss,
+                        "supcon": supcon_loss,
+                    }
+                    gradients = {
+                        name: torch.autograd.grad(
+                            objective, c4_outputs["feature"], retain_graph=True, allow_unused=True
+                        )[0]
+                        for name, objective in objectives.items()
+                    }
+                    c4_gradient_diagnostics = {
+                        f"{name}_grad_norm": float(gradient.float().norm().detach().item())
+                        if gradient is not None else 0.0
+                        for name, gradient in gradients.items()
+                    }
+                    if c4_config.get("diagnostics", {}).get("gradient_cosine", True):
+                        left, right = gradients["prototype"], gradients["supcon"]
+                        c4_gradient_diagnostics["prototype_supcon_grad_cosine"] = (
+                            float(F.cosine_similarity(left.float().flatten(), right.float().flatten(), dim=0).detach().item())
+                            if left is not None and right is not None and left.numel() else 0.0
+                        )
             latent_loss = logits.new_zeros(())
             weighted_latent_loss = logits.new_zeros(())
             latent_scale_losses = {scale: logits.new_zeros(()) for scale in ("24", "48", "96")}
@@ -1363,6 +1537,12 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
                 raise RuntimeError("Frozen B1 parameters received gradients")
             if any(parameter.grad is not None for parameter in unwrapped.correction_head.parameters()):
                 correction_gradient_batches += 1
+        if measure_corrected_gradients:
+            measured = prototype_gradient_metrics(
+                c4_model.prototype_loss, scaler.get_scale() if args.amp else 1.0,
+            )
+            corrected_crop_metrics.update(measured)
+            c4_gradient_diagnostics.update(measured)
         if args.amp:
             scaler.step(optimizer)
             scaler.update()
@@ -1375,7 +1555,45 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             )
         else:
             run_loss.update(loss.item(), n=args.batch_size)
-        run_seg_loss.update(segmentation_loss.item(), n=data.shape[0])
+        seg_value = segmentation_loss.item()
+        run_seg_loss.update(seg_value, n=data.shape[0])
+        if crop_diagnostics_logger is not None:
+            with torch.no_grad():
+                crop_diagnostics_logger.record(
+                    idx, batch_data, target[0], data[0], seg_value,
+                    prototype_loss.item() if c4_enabled else 0.0,
+                    supcon_loss.item() if c4_enabled else 0.0,
+                    pair_stats if c4_enabled else {},
+                    sampled_labels.numel() if c4_enabled else 0,
+                    int(occupancy[1:].sum().item()) if c4_enabled else 0,
+                    **({"extra": corrected_crop_metrics} if corrected_crop_metrics is not None else {}),
+                )
+        with torch.no_grad():
+            binary = torch.sigmoid(logits.detach()) > 0.5
+            truth = target > 0.5
+            reduce_dims = tuple(range(2, binary.ndim))
+            intersection = (binary & truth).sum(dim=reduce_dims).float()
+            denominator = binary.sum(dim=reduce_dims).float() + truth.sum(dim=reduce_dims).float()
+            dice_values = ((2 * intersection + 1e-6) / (denominator + 1e-6)).mean(dim=0)
+            for channel, value in enumerate(dice_values):
+                run_train_dice[channel].update(value.item(), n=data.shape[0])
+        if c4_enabled:
+            if (
+                args.rank == 0
+                and getattr(args, "logdir", None)
+                and isinstance(batch_data, dict)
+                and data.shape[0] == 1
+                and f"{seg_value:.4f}" == "1.0000"
+            ):
+                export_loss_one_crop(
+                    args.logdir, epoch, idx, batch_data, data, truth, binary, seg_value
+                )
+            run_prototype_loss.update(prototype_loss.item(), n=data.shape[0])
+            run_supcon_loss.update(supcon_loss.item(), n=data.shape[0])
+            run_diversity_loss.update(diversity_loss.item(), n=data.shape[0])
+            run_weighted_prototype_loss.update(weighted_prototype_loss.item(), n=data.shape[0])
+            run_weighted_supcon_loss.update(weighted_supcon_loss.item(), n=data.shape[0])
+            run_weighted_diversity_loss.update(weighted_diversity_loss.item(), n=data.shape[0])
         if latent_enabled:
             run_latent_loss.update(latent_loss.item(), n=data.shape[0])
             run_weighted_latent_loss.update(weighted_latent_loss.item(), n=data.shape[0])
@@ -1947,6 +2165,10 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         raise RuntimeError("B6a objective produced no correction-head gradients during the epoch")
     args._last_train_metrics = {
         "segmentation_loss": float(run_seg_loss.avg),
+        "train_TC": float(run_train_dice[0].avg),
+        "train_WT": float(run_train_dice[1].avg),
+        "train_ET": float(run_train_dice[2].avg),
+        "train_ET_TC_mean": float((run_train_dice[0].avg + run_train_dice[2].avg) / 2.0),
         "coarse_seg_loss": float(run_coarse_seg_loss.avg),
         "refine_loss": float(run_refine_loss.avg) if refinement_enabled else None,
         "reconstruction_loss": (
@@ -2040,6 +2262,24 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
         "kd_tc_loss": float(run_kd_regions["tc"].avg),
         "kd_wt_loss": float(run_kd_regions["wt"].avg),
         "total_loss": float(run_loss.avg),
+        "prototype_loss": float(run_prototype_loss.avg),
+        "supcon_loss": float(run_supcon_loss.avg),
+        "diversity_loss": float(run_diversity_loss.avg),
+        "weighted_prototype_loss": float(run_weighted_prototype_loss.avg),
+        "weighted_supcon_loss": float(run_weighted_supcon_loss.avg),
+        "weighted_diversity_loss": float(run_weighted_diversity_loss.avg),
+        "effective_prototype_weight": float(effective_prototype_weight),
+        "effective_supcon_weight": float(effective_supcon_weight),
+        "effective_diversity_weight": float(effective_diversity_weight),
+        "prototype_occupancy": c4_occupancy.cpu().tolist() if c4_occupancy is not None else None,
+        "mined_anchors_per_class": c4_mined_counts,
+        "mining_skipped_pairs": int(c4_skipped_pairs),
+        "valid_anchors": int(c4_pair_stats["valid_anchors"]),
+        "valid_positive_pairs": int(c4_pair_stats["valid_positive_pairs"]),
+        "hard_positive_similarity": float(c4_hard_positive.avg),
+        "hard_negative_similarity": float(c4_hard_negative.avg),
+        **{name: float(meter.avg) for name, meter in c4_similarity_metrics.items()},
+        "c4_gradient_diagnostics": c4_gradient_diagnostics,
         "kd_batches": int(kd_batches),
         "teacher_calls": int(teacher_calls),
         "feature_compensation_active": bool(compensation_enabled and kd_batches > 0),
@@ -2092,6 +2332,8 @@ def train_epoch(model, loader, optimizer, scaler, epoch, loss_func, args, teache
             "relative_reduction96",
         ):
             args._last_train_metrics.pop(name)
+    if crop_diagnostics_logger is not None:
+        crop_diagnostics_logger.finish(crop_writer)
     return run_loss.avg
 
 
@@ -2113,6 +2355,14 @@ def val_epoch(
     run_acc = AverageMeter()
     run_coarse_acc = AverageMeter()
     run_reconstruction_mae = AverageMeter()
+    run_validation_loss = AverageMeter()
+    validation_loss_func = DiceLoss(
+        to_onehot_y=False,
+        sigmoid=True,
+        squared_pred=bool(getattr(args, "squared_dice", False)),
+        smooth_nr=float(getattr(args, "smooth_nr", 0.0)),
+        smooth_dr=float(getattr(args, "smooth_dr", 1e-6)),
+    )
     recon_refine_config = getattr(args, "t1c_recon_refine", {})
     recon_refine_enabled = recon_refine_config.get("enabled", False)
     reconstruction_enabled = recon_refine_enabled and recon_refine_config.get(
@@ -2355,6 +2605,7 @@ def val_epoch(
                                 n=data.shape[0],
                             )
             _assert_specialist_output(logits, args)
+            run_validation_loss.update(validation_loss_func(logits, target).item(), n=data.shape[0])
             val_labels_list = decollate_batch(target)
             val_outputs_list = decollate_batch(logits)
             val_output_convert = [post_pred(post_sigmoid(val_pred_tensor)) for val_pred_tensor in val_outputs_list]
@@ -2410,6 +2661,9 @@ def val_epoch(
                 )
             start_time = time.time()
 
+    if not hasattr(args, "_validation_losses"):
+        args._validation_losses = {}
+    args._validation_losses[condition_name] = float(run_validation_loss.avg)
     if recon_refine_enabled:
         if not hasattr(args, "_validation_coarse_results"):
             args._validation_coarse_results = {}
@@ -3101,6 +3355,11 @@ def run_training(
             torch.distributed.barrier()
         print(args.rank, time.ctime(), "Epoch:", epoch)
         epoch_time = time.time()
+        if getattr(args, "experiment_name", None) in C4_MATCHED_CORRECTED_EXPERIMENTS:
+            data_seed = args.seed + epoch
+            train_loader.generator.manual_seed(data_seed)
+            if train_loader.num_workers == 0:
+                train_loader.dataset.transform.set_random_state(seed=data_seed)
         train_loss = train_epoch(
             model,
             train_loader,
@@ -3110,6 +3369,9 @@ def run_training(
             loss_func=loss_func,
             args=args,
             teacher=teacher,
+            **({"crop_writer": writer} if getattr(args, "diagnostics", {}).get(
+                "crop_sampling", {}
+            ).get("enabled") else {}),
         )
         if args.rank == 0:
             print(
@@ -3126,6 +3388,28 @@ def run_training(
             writer.add_scalar("training/segmentation_loss", metrics.get("segmentation_loss", train_loss), epoch)
             writer.add_scalar("training/total_loss", metrics.get("total_loss", train_loss), epoch)
             writer.add_scalar("training/learning_rate", optimizer.param_groups[0]["lr"], epoch)
+            if getattr(args, "contrastive", {}).get("enabled", False):
+                for name in (
+                    "prototype_loss", "supcon_loss", "diversity_loss",
+                    "weighted_prototype_loss", "weighted_supcon_loss",
+                    "weighted_diversity_loss", "effective_prototype_weight",
+                    "effective_supcon_weight", "effective_diversity_weight",
+                    "valid_anchors", "valid_positive_pairs", "mining_skipped_pairs",
+                    "hard_positive_similarity", "hard_negative_similarity",
+                    "intra_class_similarity", "inter_class_similarity", "et_core_similarity",
+                ):
+                    writer.add_scalar(f"training/c4/{name}", metrics.get(name, 0), epoch)
+                occupancy = metrics.get("prototype_occupancy")
+                if occupancy is not None:
+                    for tissue, row in enumerate(occupancy):
+                        for prototype, value in enumerate(row):
+                            writer.add_scalar(
+                                f"training/c4/occupancy/class_{tissue}_prototype_{prototype}",
+                                value, epoch,
+                            )
+                for name, value in (metrics.get("c4_gradient_diagnostics") or {}).items():
+                    if value is not None:
+                        writer.add_scalar(f"training/c4/{name}", value, epoch)
             if getattr(args, "t1c_recon_refine", {}).get("enabled", False):
                 recon_config = getattr(args, "t1c_recon_refine", {})
                 writer.add_scalar(
@@ -3268,6 +3552,7 @@ def run_training(
             for name, count in metrics.get("mask_counts", {}).items():
                 writer.add_scalar(f"training/modality_count/{name}", count, epoch)
         b_new_best = False
+        validation_results = None
         if (epoch + 1) % args.val_every == 0:
             if args.distributed:
                 torch.distributed.barrier()
@@ -3508,6 +3793,14 @@ def run_training(
                             scheduler=scheduler,
                             selection_metrics=best_b6_metrics,
                         )
+                        if getattr(args, "contrastive", {}).get("enabled", False):
+                            export_inference_only_specialist(
+                                model,
+                                os.path.join(args.logdir, "best_et_tc_inference.pt"),
+                                epoch=epoch,
+                                best_metric=val_acc_max,
+                                fold=args.fold,
+                            )
                 if _specialist_enabled(args):
                     metric_label = _selection_metric_label(
                         getattr(args, "selection_metric", "et_tc_mean")
@@ -3550,6 +3843,7 @@ def run_training(
                     print("Copying to model.pt new best model!!!!")
                     shutil.copyfile(os.path.join(args.logdir, "model_final.pt"), os.path.join(args.logdir, "model.pt"))
 
+        epoch_learning_rate = optimizer.param_groups[0]["lr"]
         if scheduler is not None:
             scheduler.step()
         if args.rank == 0 and args.logdir is not None and args.save_checkpoint:
@@ -3570,6 +3864,53 @@ def run_training(
                 best_epoch=best_epoch,
                 args=args,
             )
+
+        if args.rank == 0 and getattr(args, "contrastive", {}).get("enabled", False):
+            selection_values = None
+            c4_epoch_metrics = dict(getattr(args, "_last_train_metrics", {}))
+            if validation_results:
+                selection = getattr(args, "selection_condition", "all")
+                selection_values = validation_results.get(selection, next(iter(validation_results.values())))
+                c4_epoch_metrics["validation_segmentation_loss"] = getattr(
+                    args, "_validation_losses", {}
+                ).get(selection)
+            record_c4_epoch(
+                args.logdir,
+                epoch,
+                c4_epoch_metrics,
+                validation_values=selection_values,
+                learning_rate=epoch_learning_rate,
+            )
+            visual = getattr(args, "contrastive", {}).get("visualization", {})
+            interval = int(visual.get("interval", args.val_every))
+            if validation_results and interval > 0 and (epoch + 1) % interval == 0 and not args.distributed:
+                device = next(model.parameters()).device
+                cuda_devices = [device.index] if device.type == "cuda" else []
+                try:
+                    with torch.random.fork_rng(devices=cuda_devices):
+                        if getattr(args, "contrastive", {}).get("image_support") == "pre_intensity_bbox":
+                            from diagnose_c4 import plot_stratified
+
+                            root = Path(args.logdir) / "visualizations" / "stratified_embeddings"
+                            out = root / f"epoch_{epoch:04d}"
+                            out.mkdir(parents=True, exist_ok=True)
+                            was_training = model.training
+                            try:
+                                with autocast(enabled=args.amp):
+                                    metadata = plot_stratified(
+                                        model, val_loader, out, (args.roi_x, args.roi_y, args.roi_z),
+                                        max(1, int(visual.get("max_embeddings", 2000)) // 4),
+                                        args.contrastive["mining"].get("exclude_ambiguous_boundaries", True),
+                                        reference_dir=root, fixed_seed=int(visual.get("fixed_seed", 12345)),
+                                    )
+                                (out / "provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
+                            finally:
+                                model.train(was_training)
+                        else:
+                            export_embedding_snapshot(model, next(iter(val_loader)), args, epoch)
+                except Exception:
+                    print(f"C4 embedding preview failed at epoch {epoch}; training will continue.")
+                    traceback.print_exc()
 
     if getattr(args, "evaluate_modality_masks_after_training", False):
         if args.distributed:
