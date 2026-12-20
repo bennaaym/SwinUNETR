@@ -63,12 +63,16 @@ class RandETTCAwareCropd(Randomizable, MapTransform):
             f"No valid crop-center voxels are available for requested category '{requested}'"
         )
 
+    def _center_masks(self, raw_array):
+        masks = {tissue: raw_array == label for tissue, label in self.raw_ids.items()}
+        masks["background"] = ~np.isin(raw_array, (1, 2, 3))
+        return masks
+
     def __call__(self, data):
         result = dict(data)
         raw = self._raw_label(result[self.label_key])
         raw_array = raw.detach().cpu().numpy() if isinstance(raw, torch.Tensor) else np.asarray(raw)
-        masks = {tissue: raw_array == label for tissue, label in self.raw_ids.items()}
-        masks["background"] = ~np.isin(raw_array, (1, 2, 3))
+        masks = self._center_masks(raw_array)
         requested, category, fallback_transition = self._choose_category(masks)
         candidates = np.argwhere(masks[category])
         center = candidates[int(self.R.randint(len(candidates)))]
@@ -101,6 +105,9 @@ class RandETTCAwareCropd(Randomizable, MapTransform):
         result["crop_fallback_transition"] = fallback_transition
         result["crop_center_raw_label"] = center_label
         result["crop_center_sanity_ok"] = True
+        result["source_et_voxels"] = int((raw_array == 3).sum())
+        result["source_tc_voxels"] = int(np.isin(raw_array, (1, 3)).sum())
+        result["source_wt_voxels"] = int(np.isin(raw_array, (1, 2, 3)).sum())
         # Coordinates refer to the unaugmented, foreground-cropped volume and ROI.
         result["crop_selected_voxel"] = np.asarray(center, dtype=np.int64)
         result["crop_selected_voxel_in_roi"] = np.asarray(center - starts, dtype=np.int64)
@@ -122,6 +129,26 @@ class RandTumorAwareCropd(RandETTCAwareCropd):
     def __init__(self, keys, label_key, spatial_size, ratios, fallback=None):
         super().__init__(keys, label_key, spatial_size, ratios)
         self.fallback = {**type(self).fallback, **(fallback or {})}
+
+
+class RandE2Cropd(RandETTCAwareCropd):
+    """Exclusive ET, TC-only and non-target center sampling.
+
+    If the requested class is absent, use the first present class in its
+    fallback list. The crop is clamped to image bounds by the parent sampler.
+    """
+
+    categories = ("et", "tc_non_et", "non_target")
+    raw_ids = {"et": 3, "tc_non_et": 1}
+    fallback = {
+        "et": ("tc_non_et", "non_target"),
+        "tc_non_et": ("et", "non_target"),
+        "non_target": ("tc_non_et", "et"),
+    }
+
+    def _center_masks(self, raw_array):
+        return {"et": raw_array == 3, "tc_non_et": raw_array == 1,
+                "non_target": ~np.isin(raw_array, (1, 3))}
 
 
 def select_input_modalities(files, modalities, expose_t1c_target=False):
@@ -393,7 +420,9 @@ def get_loader(args):
     if crop_sampling.get("enabled", False):
         roi = [args.roi_x, args.roi_y, args.roi_z]
         sampler_options = dict(keys=spatial_keys, label_key="label", spatial_size=roi)
-        if crop_sampling.get("strategy") == "tumor_aware":
+        if crop_sampling.get("strategy") == "e2":
+            sampler = RandE2Cropd(**sampler_options, ratios=crop_sampling["probabilities"])
+        elif crop_sampling.get("strategy") == "tumor_aware":
             sampler = RandTumorAwareCropd(
                 **sampler_options, ratios=crop_sampling["probabilities"],
                 fallback=crop_sampling.get("fallback"),
@@ -475,7 +504,8 @@ def get_loader(args):
             num_workers=args.workers,
             sampler=train_sampler,
             pin_memory=True,
-            **({"generator": torch.Generator().manual_seed(args.seed)} if matched else {}),
+            **({"generator": torch.Generator().manual_seed(args.seed)}
+               if matched or getattr(args, "experiment_name", None) in ("E2", "E3", "E5", "E5-LowSupCon") else {}),
         )
         val_ds = data.Dataset(data=validation_files, transform=val_transform)
         val_sampler = Sampler(val_ds, shuffle=False) if args.distributed else None

@@ -1,0 +1,14 @@
+experiment: {name: E3, fold: 2, seed: 12345}
+data:
+  dataset: brats2024
+  data_dir: ./data
+  json_list: ./jsons/brats2024_folds.json
+  workers: 4
+output: {directory: runs/e3_100ep_fold2}
+specialist: {input_modalities: [t1n, t2w, t2f]}
+initialization: {checkpoint: runs/t1c_missing_3ch_specialist/fold_2/best_et_tc.pt}
+model: {architecture: swinunetr, in_channels: 3, out_channels: 3, feature_size: 48, roi_x: 96, roi_y: 96, roi_z: 96, use_checkpoint: true}
+training: {max_epochs: 100, val_every: 5, batch_size: 1, learning_rate: 0.00002, weight_decay: 0.00001, warmup_epochs: 5}
+validation: {sw_batch_size: 4, infer_overlap: 0.5, threshold: 0.5}
+crop_sampling: {enabled: false}
+tversky: {alpha: 0.7, beta: 0.3, region_weights: [1, 1, 1]}
